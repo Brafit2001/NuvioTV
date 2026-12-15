@@ -3,6 +3,7 @@ package com.nuvio.tv.ui.screens.player
 import android.net.Uri
 import android.os.SystemClock
 import androidx.media3.common.Player
+import com.nuvio.tv.core.torrent.TorrentState
 import com.nuvio.tv.data.repository.PlaybackIssueLoadingEventInput
 import com.nuvio.tv.data.repository.PlaybackIssueLoadingInput
 import kotlinx.coroutines.delay
@@ -139,6 +140,8 @@ internal fun PlayerRuntimeController.buildPlaybackIssueLoadingInput(reportReason
     val now = SystemClock.elapsedRealtime()
     val state = _uiState.value
     val player = _exoPlayer
+    val liveTorrentState = torrentService.state.value as? TorrentState.Streaming
+    val torrentStats = _torrentStats.value
     val elapsedMs = if (loadingDiagnosticsStartedAtMs > 0L) now - loadingDiagnosticsStartedAtMs else 0L
     val phaseElapsedMs = if (currentLoadingPhaseStartedAtMs > 0L) now - currentLoadingPhaseStartedAtMs else 0L
     return PlaybackIssueLoadingInput(
@@ -164,9 +167,9 @@ internal fun PlayerRuntimeController.buildPlaybackIssueLoadingInput(reportReason
         addonSubtitlesCount = state.addonSubtitles.size,
         isLoadingSourceStreams = state.isLoadingSourceStreams,
         isLoadingEpisodeStreams = state.isLoadingEpisodeStreams,
-        torrentDownloadSpeed = state.torrentDownloadSpeed,
-        torrentPeers = state.torrentPeers,
-        torrentSeeds = state.torrentSeeds,
+        torrentDownloadSpeed = liveTorrentState?.downloadSpeed ?: torrentStats.downloadSpeed,
+        torrentPeers = liveTorrentState?.peers ?: torrentStats.peers,
+        torrentSeeds = liveTorrentState?.seeds ?: torrentStats.seeds,
         rawEventLines = loadingDiagnosticRawEventLines.toList(),
         events = loadingDiagnosticEvents.map {
             PlaybackIssueLoadingEventInput(

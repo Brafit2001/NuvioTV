@@ -306,10 +306,10 @@ class StreamRepositoryPluginIsolationTest {
             firstArg<List<AddonStreams>>()
         }
         val availability = mockk<LocalDebridAvailabilityService>()
-        coEvery { availability.markChecking(any()) } coAnswers {
+        coEvery { availability.markChecking(any(), any()) } coAnswers {
             firstArg<List<AddonStreams>>()
         }
-        coEvery { availability.annotateCachedAvailability(any()) } coAnswers {
+        coEvery { availability.annotateCachedAvailability(any(), any()) } coAnswers {
             firstArg<List<AddonStreams>>()
         }
 

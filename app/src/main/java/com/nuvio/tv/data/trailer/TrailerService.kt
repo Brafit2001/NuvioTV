@@ -26,7 +26,39 @@ private const val TAG = "TrailerService"
 private const val TMDB_TRAILER_FALLBACK_LANGUAGE = "en-US"
 private val YOUTUBE_SOURCE_CACHE_TTL: Duration = Duration.ofHours(3)
 private val YOUTUBE_VIDEO_ID_REGEX = Regex("^[a-zA-Z0-9_-]{11}$")
+private val EXPIRE_REGEX = Regex("/expire/(\\d+)/")
 private const val MAX_YOUTUBE_CANDIDATES = 3
+private const val TRAILER_CACHE_MAX_ENTRIES = 128
+
+private class BoundedTrailerLruCache<K, V>(private val maxEntries: Int) {
+    private val map = object : LinkedHashMap<K, V>(maxEntries + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?): Boolean {
+            return size > maxEntries
+        }
+    }
+
+    @Synchronized
+    operator fun get(key: K): V? = map[key]
+
+    @Synchronized
+    operator fun set(key: K, value: V) {
+        map[key] = value
+    }
+
+    @Synchronized
+    fun remove(key: K, expectedValue: V): Boolean {
+        if (map[key] === expectedValue) {
+            map.remove(key)
+            return true
+        }
+        return false
+    }
+
+    @Synchronized
+    fun clear() {
+        map.clear()
+    }
+}
 
 // Top level so the lambda doesn't capture the TrailerService instance from its constructor call.
 private fun trailerHeightCap(trailerSettingsDataStore: TrailerSettingsDataStore): suspend () -> Int = {
@@ -62,12 +94,12 @@ class TrailerService(
         maxTrailerVideoHeight = trailerHeightCap(trailerSettingsDataStore)
     )
 
-    // Cache: "title|year|tmdbId|type|maxHeight" -> trailer playback source (NEGATIVE_CACHE sentinel for misses).
+    // Bounded LRU cache: "title|year|tmdbId|type|maxHeight" -> trailer playback source (NEGATIVE_CACHE sentinel for misses).
     // The height is part of the key so toggling 4K trailers takes effect without a restart.
-    private val cache = ConcurrentHashMap<String, TrailerPlaybackSource>()
+    private val cache = BoundedTrailerLruCache<String, TrailerPlaybackSource>(TRAILER_CACHE_MAX_ENTRIES)
     private val NEGATIVE_CACHE = TrailerPlaybackSource(videoUrl = "")
-    // Time-bound cache: youtubeVideoId -> resolved playback source (success-only)
-    private val youtubeSourceCache = ConcurrentHashMap<String, CachedTrailerPlaybackSource>()
+    // Bounded time-bound LRU cache: youtubeVideoId -> resolved playback source (success-only)
+    private val youtubeSourceCache = BoundedTrailerLruCache<String, CachedTrailerPlaybackSource>(TRAILER_CACHE_MAX_ENTRIES)
     // Extractions running right now, by the same key as youtubeSourceCache
     private val inFlightYoutubeSources = ConcurrentHashMap<String, CompletableDeferred<TrailerPlaybackSource?>>()
 
@@ -86,7 +118,9 @@ class TrailerService(
         year: String? = null,
         tmdbId: String? = null,
         type: String? = null,
-        ignoreUseTrailersGate: Boolean = false
+        ignoreUseTrailersGate: Boolean = false,
+        knownYouTubeIds: List<String> = emptyList(),
+        skipTmdbVideosLookup: Boolean = false
     ): TrailerPlaybackSource? = withContext(Dispatchers.IO) {
         // Read the TMDB settings once and reuse for both the "Disable Trailers"
         // gate and the trailer language lookup below. The gate respects the
@@ -113,6 +147,38 @@ class TrailerService(
 
         try {
             Log.d(TAG, "Searching trailer: title=$title, year=$year, tmdbId=$tmdbId, type=$type")
+
+            // If caller already has ranked YouTube IDs (e.g. from TMDB enrichment append_to_response),
+            // extract directly and avoid a redundant TMDB /videos HTTP request.
+            val cleanKnownIds = knownYouTubeIds
+                .asSequence()
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .take(MAX_YOUTUBE_CANDIDATES)
+                .toList()
+            for (ytId in cleanKnownIds) {
+                if (inAppYouTubeExtractor.isRateLimited()) {
+                    Log.w(TAG, "YouTube is rate limiting, not trying remaining known YouTube candidates")
+                    break
+                }
+                val source = getTrailerPlaybackSourceFromYouTubeUrl(
+                    youtubeUrl = "https://www.youtube.com/watch?v=$ytId",
+                    title = title,
+                    year = year
+                )
+                if (source != null) {
+                    cache[cacheKey] = source
+                    return@withContext source
+                }
+            }
+
+            if (skipTmdbVideosLookup) {
+                if ((tmdbId != null || cleanKnownIds.isNotEmpty()) && !inAppYouTubeExtractor.isRateLimited()) {
+                    cache[cacheKey] = NEGATIVE_CACHE
+                }
+                return@withContext null
+            }
 
             // TMDB-first path. Gated on `useTrailers` above so the
             // user's toggle in TMDB enrichment settings is honored.
@@ -167,15 +233,25 @@ class TrailerService(
 
     suspend fun getExternalTrailerUrl(
         tmdbId: String?,
-        type: String?
+        type: String?,
+        knownYouTubeIds: List<String> = emptyList(),
+        skipTmdbVideosLookup: Boolean = false
     ): String? = withContext(Dispatchers.IO) {
+        val knownId = knownYouTubeIds.firstOrNull { it.isNotBlank() }?.trim()
         // Parse the id first so an invalid/null tmdbId short-circuits without
-        // touching the settings DataStore at all.
-        val numericTmdbId = tmdbId?.toIntOrNull() ?: return@withContext null
+        // touching the settings DataStore at all (unless caller provided knownYouTubeIds).
+        val numericTmdbId = tmdbId?.toIntOrNull()
+        if (numericTmdbId == null && knownId == null) return@withContext null
         // Read settings once and use for both the "Disable Trailers" gate and
         // the trailer language. See #1647 for the gate rationale.
         val tmdbSettings = runCatching { tmdbSettingsDataStore.settings.first() }.getOrNull()
         if (tmdbSettings?.useTrailers != true) {
+            return@withContext null
+        }
+        if (knownId != null) {
+            return@withContext "https://www.youtube.com/watch?v=$knownId"
+        }
+        if (skipTmdbVideosLookup || numericTmdbId == null) {
             return@withContext null
         }
         val mediaType = normalizeTmdbMediaType(type)
@@ -492,8 +568,7 @@ class TrailerService(
      */
     private fun extractUrlExpireInstant(source: TrailerPlaybackSource): Instant? {
         val url = source.videoUrl
-        val expireRegex = Regex("/expire/(\\d+)/")
-        val match = expireRegex.find(url) ?: return null
+        val match = EXPIRE_REGEX.find(url) ?: return null
         val epoch = match.groupValues[1].toLongOrNull() ?: return null
         return Instant.ofEpochSecond(epoch)
     }

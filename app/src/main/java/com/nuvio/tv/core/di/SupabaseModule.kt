@@ -29,6 +29,7 @@ import io.github.jan.supabase.realtime.websocket.KtorRealtimeWebsocketFactory
 import io.github.jan.supabase.storage.Storage
 import io.github.jan.supabase.storage.storage
 import io.github.jan.supabase.supabaseJson
+import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.HttpResponseValidator
 import io.ktor.client.plugins.HttpRequestRetry
 import io.ktor.client.plugins.defaultRequest
@@ -36,8 +37,7 @@ import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.statement.request
 import io.ktor.http.HttpHeaders
 import io.ktor.serialization.kotlinx.KotlinxWebsocketSerializationConverter
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
 import javax.inject.Singleton
 import kotlin.time.Duration.Companion.seconds
 
@@ -55,15 +55,26 @@ object SupabaseModule {
     @Singleton
     @OptIn(SupabaseInternal::class)
     fun provideSupabaseClient(
-        serverConfiguration: ServerConfiguration
-    ): SupabaseClient = runBlocking(Dispatchers.IO) {
+        serverConfiguration: ServerConfiguration,
+        baseClient: OkHttpClient
+    ): SupabaseClient {
         val userAgent = "NuvioTV/${BuildConfig.VERSION_NAME.ifBlank { "dev" }}"
         val rateLimitCoordinator = BackendRateLimitCoordinator()
+        val supabaseOkHttpClient = baseClient.newBuilder()
+            .cache(null)
+            .apply {
+                interceptors().clear()
+                networkInterceptors().clear()
+            }
+            .build()
         lateinit var client: SupabaseClient
         client = createSupabaseClient(
             supabaseUrl = serverConfiguration.backendUrl,
             supabaseKey = serverConfiguration.publishableKey
         ) {
+            httpEngine = OkHttp.create {
+                preconfigured = supabaseOkHttpClient
+            }
             httpConfig {
                 install(BackendRateLimitPlugin) {
                     coordinator = rateLimitCoordinator
@@ -126,7 +137,7 @@ object SupabaseModule {
                 }
             }
         }
-        client
+        return client
     }
 
 

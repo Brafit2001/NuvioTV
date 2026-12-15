@@ -3435,4 +3435,6 @@
     <string name="autosync_label_synced">Auto synced</string>
     <string name="stream_resume_from_time">Resume from %1$s</string>
     <string name="stream_resume_from_percent">Resume from %1$d%%</string>
+    <string name="movie_audio_missing">No sources identify the audio language.</string>
+    <string name="movie_audio_unconfirmed">Could not confirm the requested audio. Playback is paused.</string>
 </resources>

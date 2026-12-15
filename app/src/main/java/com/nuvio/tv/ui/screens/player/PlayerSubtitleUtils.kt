@@ -35,7 +35,9 @@ internal object PlayerSubtitleUtils {
         }
 
         if (containsAny("spanish", "espanol", "español", "castellano")) {
-            if (containsAny("latin", "latino", "latinoamerica", "latinoamericano", "lat am", "latam", "es 419", "es419", "la", "(419)")) {
+            if (containsAny("latin", "latino", "latinoamerica", "latinoamericano", "lat am", "latam", "es 419", "es419", "(419)") ||
+                "la" in tokenized.split(' ')
+            ) {
                 return "es-419"
             }
             return "es"

@@ -14,6 +14,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 private data class MediaRef(val provider: String, val id: String, val mediaType: String)
+private val IMDB_ID_REGEX = Regex("tt\\d+")
 
 @Singleton
 class MDBListRepository internal constructor(
@@ -141,8 +142,7 @@ class MDBListRepository internal constructor(
 
     private fun extractImdbId(rawId: String?): String? {
         if (rawId.isNullOrBlank()) return null
-        val regex = Regex("tt\\d+")
-        return regex.find(rawId)?.value
+        return IMDB_ID_REGEX.find(rawId)?.value
     }
 
     private fun extractPrefixedId(rawId: String?, prefix: String): String? {

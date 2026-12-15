@@ -937,41 +937,68 @@ internal fun HomeViewModel.updateCatalogItemMdbListRatings(
     itemId: String,
     ratings: com.nuvio.tv.domain.model.MDBListRatings
 ) {
+    updateCatalogItemsMdbListRatings(mapOf(itemId to ratings))
+}
+
+internal fun HomeViewModel.updateCatalogItemsMdbListRatings(
+    ratingsByItemId: Map<String, com.nuvio.tv.domain.model.MDBListRatings>
+) {
+    if (ratingsByItemId.isEmpty()) return
     val order = currentMdbListSettings.ratingOrder
-    fun mergeItem(currentItem: MetaPreview): MetaPreview =
+
+    fun mergeItem(
+        currentItem: MetaPreview,
+        ratings: com.nuvio.tv.domain.model.MDBListRatings
+    ): MetaPreview =
         currentItem.copy(
             mdbListRatings = ratings,
             mdbListRatingOrder = order,
             imdbRating = ratings.imdb?.toFloat() ?: currentItem.imdbRating
         )
 
-    updateIndexedCatalogItem(itemId, ::mergeItem)
-    // Apply to _uiState.catalogRows for ALL layouts including MODERN.
-    // applyEnrichmentToDisplayedRows skips MODERN, but MDB ratings must
-    // reach catalogRows so the carousel presentation rebuild picks them up.
+    ratingsByItemId.forEach { (itemId, ratings) ->
+        updateIndexedCatalogItem(itemId) { currentItem -> mergeItem(currentItem, ratings) }
+    }
+
+    // Apply all resolved ratings in a single batched _uiState update for ALL layouts including MODERN.
     _uiState.update { state ->
         var changed = false
         val updatedRows = state.catalogRows.map { row ->
-            val idx = row.items.indexOfFirst { it.id == itemId }
-            if (idx < 0) row
-            else {
-                val merged = mergeItem(row.items[idx])
-                if (merged == row.items[idx]) row
-                else {
+            var rowItems: MutableList<MetaPreview>? = null
+            for (idx in row.items.indices) {
+                val item = row.items[idx]
+                val ratings = ratingsByItemId[item.id] ?: continue
+                val merged = mergeItem(item, ratings)
+                if (merged != item) {
+                    if (rowItems == null) {
+                        rowItems = row.items.toMutableList()
+                    }
+                    rowItems[idx] = merged
                     changed = true
-                    row.copy(items = row.items.toMutableList().apply { set(idx, merged) })
                 }
             }
+            if (rowItems != null) row.copy(items = rowItems) else row
         }
         if (changed) state.copy(catalogRows = updatedRows) else state
     }
 
-    val existing = _enrichedPreviews.value[itemId]
-    if (existing != null) {
-        val enriched = findCatalogItemById(itemId)
-        if (enriched != null && enriched != existing) {
-            _lastEnrichedPreview.value = enriched
-            addEnrichedPreview(itemId, enriched)
+    val currentEnriched = _enrichedPreviews.value
+    if (currentEnriched.isNotEmpty()) {
+        val updates = mutableMapOf<String, MetaPreview>()
+        var lastUpdated: MetaPreview? = null
+        ratingsByItemId.keys.forEach { itemId ->
+            val existing = currentEnriched[itemId] ?: return@forEach
+            val enriched = findCatalogItemById(itemId)
+            if (enriched != null && enriched != existing) {
+                updates[itemId] = enriched
+                lastUpdated = enriched
+            }
+        }
+        if (updates.isNotEmpty()) {
+            lastUpdated?.let { _lastEnrichedPreview.value = it }
+            updates.forEach { (itemId, enriched) ->
+                addEnrichedPreview(itemId, enriched)
+            }
         }
     }
 }

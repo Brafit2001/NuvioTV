@@ -1,5 +1,6 @@
 package com.nuvio.tv.ui.screens.player
 
+import androidx.compose.runtime.Immutable
 import androidx.media3.common.C
 import androidx.media3.common.TrackGroup
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -233,18 +234,9 @@ data class PlayerUiState(
     // Stream info overlay
     val showStreamInfoOverlay: Boolean = false,
     val streamInfoData: StreamInfoData? = null,
-    // Torrent streaming state
+    // Torrent streaming state (high-frequency telemetry lives in TorrentStatsUiState)
     val isTorrentStream: Boolean = false,
-    val torrentDownloadSpeed: Long = 0L,
-    val torrentUploadSpeed: Long = 0L,
-    val torrentPeers: Int = 0,
-    val torrentSeeds: Int = 0,
-    val torrentBufferProgress: Float = 0f,
-    val torrentTotalProgress: Float = 0f,
     val showTorrentStats: Boolean = false,
-    // Torrent mid-playback rebuffering (shown on the buffering spinner, not loading overlay)
-    val torrentBufferingMessage: String? = null,
-    val torrentBufferingProgress: Float = 0f,
     // When true, suppress all torrent stats text (buffer, seeds, peers, speed)
     // from loading overlay, rebuffering indicator, and corner overlay.
     val hideTorrentStats: Boolean = true,
@@ -270,6 +262,18 @@ internal fun PlayerUiState.clearFrameRateDetection(): PlayerUiState = copy(
     detectedFrameRateRaw = 0f,
     detectedFrameRate = 0f,
     detectedFrameRateSource = null
+)
+
+@Immutable
+data class TorrentStatsUiState(
+    val downloadSpeed: Long = 0L,
+    val uploadSpeed: Long = 0L,
+    val peers: Int = 0,
+    val seeds: Int = 0,
+    val bufferProgress: Float = 0f,
+    val totalProgress: Float = 0f,
+    val bufferingMessage: String? = null,
+    val bufferingProgress: Float = 0f
 )
 
 data class PlaybackTimelineState(

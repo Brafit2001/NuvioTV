@@ -39,7 +39,8 @@ class TorrentService @Inject constructor(
     companion object {
         private const val TAG = "TorrentService"
         private const val SAMPLE_INTERVAL_MS = 1_000L
-        private const val STATS_INTERVAL_MS = 250L
+        private const val STATS_INTERVAL_FAST_MS = 250L
+        private const val STATS_INTERVAL_STEADY_MS = 1_000L
     }
 
     private data class EngineConfigurationKey(
@@ -71,6 +72,8 @@ class TorrentService @Inject constructor(
     private var currentStreamId: String? = null
     @Volatile
     private var engine: NuvioEngine? = null
+    @Volatile
+    private var steadyPlayback: Boolean = false
     private var engineConfigurationKey: EngineConfigurationKey? = null
     private val knownTorrentIds = mutableSetOf<String>()
 
@@ -106,6 +109,10 @@ class TorrentService @Inject constructor(
                 _cacheState.value = _cacheState.value.copy(isClearing = false)
             }
         }
+    }
+
+    fun setSteadyPlayback(steady: Boolean) {
+        steadyPlayback = steady
     }
 
     fun stopStream() {
@@ -244,6 +251,7 @@ class TorrentService @Inject constructor(
             currentTorrentId = null
             currentStreamId = null
             statsJob = null
+            steadyPlayback = false
             _state.value = TorrentState.Idle
             value to job
         }
@@ -263,6 +271,7 @@ class TorrentService @Inject constructor(
             currentTorrentId = null
             currentStreamId = null
             statsJob = null
+            steadyPlayback = false
             _state.value = terminalState
             value to job
         }
@@ -455,8 +464,12 @@ class TorrentService @Inject constructor(
                             deliveredBytes = route?.deliveredBytes ?: latest.deliveredBytes
                         )
                     }
+                    val isSteadyFlow = steadyPlayback ||
+                        (route != null && route.deliveredBytes > 0L && route.bufferProgress >= 0.99f)
+                    delay(if (isSteadyFlow) STATS_INTERVAL_STEADY_MS else STATS_INTERVAL_FAST_MS)
+                } else {
+                    delay(STATS_INTERVAL_FAST_MS)
                 }
-                delay(STATS_INTERVAL_MS)
             }
         }
     }
@@ -493,6 +506,7 @@ class TorrentService @Inject constructor(
 
     private fun beginStreamGeneration(): Long = synchronized(lifecycleLock) {
         streamGeneration += 1
+        steadyPlayback = false
         _state.value = TorrentState.Connecting()
         streamGeneration
     }

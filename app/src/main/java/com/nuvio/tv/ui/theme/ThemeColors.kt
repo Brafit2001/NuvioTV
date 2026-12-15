@@ -1,9 +1,12 @@
 package com.nuvio.tv.ui.theme
 
+import androidx.compose.runtime.Immutable
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import com.nuvio.tv.domain.model.AppTheme
 import com.nuvio.tv.domain.model.CustomThemeColors
 
+@Immutable
 data class ThemeColorPalette(
     val secondary: Color,
     val secondaryVariant: Color,
@@ -24,7 +27,11 @@ data class ThemeColorPalette(
     val menu: Color = NuvioPrimitives.neutral875,
     val modal: Color = NuvioPrimitives.neutral900,
     val playerOverlay: Color = Color(0xCC000000)
-)
+) {
+    val cachedAccentBrush: Brush by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        createThemeBrush(accentGradient)
+    }
+}
 
 object ThemeColors {
     val Crimson = ThemeColorPalette(

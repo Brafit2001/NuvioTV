@@ -450,12 +450,12 @@ class StartupSyncService @Inject constructor(
         try {
             val profileId = profileManager.activeProfileId.value
             val syncState = startupSyncPreferences.getState(profileId)
+            val nowMs = System.currentTimeMillis()
             val canUseWarmSync = !force &&
-                lastPulledKey == pullKey(userId) &&
-                lastPulledAtMs > 0L &&
                 syncState.lastFullPullUserId == userId &&
                 syncState.lastFullPullAtMs > 0L &&
-                System.currentTimeMillis() - syncState.lastFullPullAtMs < FULL_STARTUP_PULL_TTL_MS &&
+                nowMs >= syncState.lastFullPullAtMs &&
+                nowMs - syncState.lastFullPullAtMs < FULL_STARTUP_PULL_TTL_MS &&
                 (!includeProfileSettings || syncState.lastFullPullIncludedProfileSettings)
 
             if (canUseWarmSync) {

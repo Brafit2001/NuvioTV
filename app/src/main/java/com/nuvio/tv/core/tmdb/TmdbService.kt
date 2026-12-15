@@ -15,6 +15,28 @@ import javax.inject.Singleton
 
 private const val TAG = "TmdbService"
 private val TMDB_API_KEY = BuildConfig.TMDB_API_KEY
+private const val ID_CACHE_MAX_ENTRIES = 256
+
+private class BoundedIdLruCache<K, V>(private val maxEntries: Int) {
+    private val map = object : LinkedHashMap<K, V>(maxEntries + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?): Boolean {
+            return size > maxEntries
+        }
+    }
+
+    @Synchronized
+    operator fun get(key: K): V? = map[key]
+
+    @Synchronized
+    operator fun set(key: K, value: V) {
+        map[key] = value
+    }
+
+    @Synchronized
+    fun clear() {
+        map.clear()
+    }
+}
 
 /**
  * Service to handle TMDB ID conversions and lookups.
@@ -25,10 +47,10 @@ class TmdbService @Inject constructor(
     private val tmdbApi: TmdbApi
 ) {
     // Cache: IMDB ID -> TMDB ID (keyed by "$imdbId:$mediaType")
-    private val imdbToTmdbCache = ConcurrentHashMap<String, Int>()
+    private val imdbToTmdbCache = BoundedIdLruCache<String, Int>(ID_CACHE_MAX_ENTRIES)
     
     // Cache: TMDB ID -> IMDB ID (keyed by "$tmdbId:$mediaType")
-    private val tmdbToImdbCache = ConcurrentHashMap<String, String>()
+    private val tmdbToImdbCache = BoundedIdLruCache<String, String>(ID_CACHE_MAX_ENTRIES)
 
     private val imdbToTmdbInFlight = ConcurrentHashMap<String, CompletableDeferred<Int?>>()
     private val tmdbToImdbInFlight = ConcurrentHashMap<String, CompletableDeferred<String?>>()

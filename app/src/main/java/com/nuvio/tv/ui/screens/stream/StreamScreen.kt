@@ -4,7 +4,6 @@ package com.nuvio.tv.ui.screens.stream
 
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import androidx.activity.compose.BackHandler
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
@@ -115,10 +114,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.res.stringResource
 import com.nuvio.tv.R
 import android.util.Log
-import dev.chrisbanes.haze.HazeInputScale
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.hazeEffect
-import dev.chrisbanes.haze.hazeSource
 
 
 @OptIn(ExperimentalTvMaterial3Api::class)
@@ -129,10 +124,20 @@ fun StreamScreen(
     restoreSourceSelection: Boolean = false,
     onSourceSelectionRestoreHandled: () -> Unit = {},
     onBackPress: () -> Unit,
+    onMovieDetails: () -> Unit = onBackPress,
     onStreamSelected: (StreamPlaybackInfo) -> Unit,
     onAutoPlayResolved: (StreamPlaybackInfo) -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    var showManual by rememberSaveable { mutableStateOf(false) }
+    if (viewModel.homePlayback != null && !showManual) {
+        HomePlaybackScreen(
+            viewModel, uiState, onMovieDetails, onBackPress,
+            onManual = { showManual = true },
+            onPlay = onAutoPlayResolved
+        )
+        return
+    }
     val watchProgress by viewModel.watchProgress.collectAsStateWithLifecycle()
     val resumeProgress = streamResumeProgress(watchProgress, startFromBeginning)
     val resumePositionMs = resumeProgress?.position?.takeIf { it > 0L }
@@ -164,9 +169,6 @@ fun StreamScreen(
         initialValue = StreamBadgeSettings()
     )
     val scope = rememberCoroutineScope()
-    val streamHazeState = remember {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) HazeState() else null
-    }
 
     LaunchedEffect(restoreSourceSelection) {
         if (restoreSourceSelection) {
@@ -408,12 +410,7 @@ fun StreamScreen(
         // Full screen backdrop
         StreamBackdrop(
             backdrop = uiState.backdrop ?: uiState.poster,
-            isLoading = uiState.isLoading,
-            modifier = if (streamHazeState != null && uiState.autoPlayDecided && !showOverlay) {
-                Modifier.hazeSource(state = streamHazeState)
-            } else {
-                Modifier
-            }
+            isLoading = uiState.isLoading
         )
 
         if (!uiState.autoPlayDecided) {
@@ -518,7 +515,6 @@ fun StreamScreen(
                     },
                     onRetry = { viewModel.onEvent(StreamScreenEvent.OnRetry) },
                     onExpandStreams = { viewModel.expandFilteredStreamsIfNeeded() },
-                    hazeState = streamHazeState,
                     modifier = Modifier
                         .weight(0.6f)
                         .fillMaxHeight()
@@ -781,7 +777,6 @@ private fun RightStreamSection(
     onRestoreFocusedStreamHandled: () -> Unit,
     onRetry: () -> Unit,
     onExpandStreams: () -> Unit = {},
-    hazeState: HazeState?,
     modifier: Modifier = Modifier
 ) {
     val isRtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
@@ -885,27 +880,17 @@ private fun RightStreamSection(
             exit = fadeOut(animationSpec = tween(120))
         ) {
             // Content area – resume pill, addon chips and streams all inside one card
+            val panelCornerRadius = NuvioTheme.radii.xl
+            val panelShape = remember(panelCornerRadius) { RoundedCornerShape(panelCornerRadius) }
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .clip(RoundedCornerShape(NuvioTheme.radii.xl))
-                    .then(
-                        if (hazeState != null) {
-                            Modifier.hazeEffect(state = hazeState) {
-                                blurRadius = NuvioTheme.effects.blurPanel
-                                noiseFactor = 0.04f
-                                inputScale = HazeInputScale.Fixed(0.66f)
-                            }
-                        } else {
-                            Modifier
-                        }
-                    )
-                    .background(
-                        if (hazeState != null) {
-                            Color(0xFF1C1C1E).copy(alpha = 0.65f)
-                        } else {
-                            NuvioTheme.colors.BackgroundCard.copy(alpha = 0.5f)
-                        }
+                    .clip(panelShape)
+                    .background(Color(0xFF141416).copy(alpha = 0.84f))
+                    .border(
+                        width = NuvioTheme.spacing.hairline,
+                        color = Color.White.copy(alpha = 0.08f),
+                        shape = panelShape
                     )
                     .padding(NuvioTheme.spacing.lg)
             ) {
@@ -1272,7 +1257,7 @@ private fun StreamsList(
         contentPadding = PaddingValues(start = NuvioTheme.spacing.sm, end = NuvioTheme.spacing.sm, top = NuvioTheme.spacing.sm, bottom = NuvioTheme.spacing.xxl)
     ) {
         sharedStream?.let { shared ->
-            item(key = "party_shared_stream") {
+            item(key = "party_shared_stream", contentType = "party_shared_stream") {
                 Column(
                     modifier = Modifier.padding(vertical = NuvioTheme.spacing.xs),
                     verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
@@ -1302,9 +1287,11 @@ private fun StreamsList(
                 }
             }
         }
-        itemsIndexed(streams, key = { index, _ ->
-            streamKeys[index]
-        }) { index, stream ->
+        itemsIndexed(
+            items = streams,
+            key = { index, _ -> streamKeys[index] },
+            contentType = { _, _ -> "stream_item" }
+        ) { index, stream ->
             Column(
                 modifier = Modifier.padding(vertical = NuvioTheme.spacing.xs),
                 verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
@@ -1378,7 +1365,10 @@ private fun StreamCard(
     val streamName = remember(stream, unknownStreamLabel) { stream.getDisplayNameOrNull() ?: unknownStreamLabel }
     val streamDescription = remember(stream) { stream.getDisplayDescription() }
     val hasBadges = stream.badges.isNotEmpty() || (showFileSizeBadges && stream.behaviorHints?.videoSize != null) || reserveBadgeSpace
-    val cardShape = RoundedCornerShape(NuvioTheme.radii.md)
+    val cardCornerRadius = NuvioTheme.radii.md
+    val cardShape = remember(cardCornerRadius) { RoundedCornerShape(cardCornerRadius) }
+    val logoCornerRadius = NuvioTheme.radii.xs
+    val logoShape = remember(logoCornerRadius) { RoundedCornerShape(logoCornerRadius) }
     val hasGradientFocusRing = NuvioTheme.palette.focusRingGradient.size > 1
 
     var isFocused by remember { mutableStateOf(false) }
@@ -1526,7 +1516,7 @@ private fun StreamCard(
                             contentDescription = null,
                             modifier = Modifier
                                 .size(NuvioTheme.spacing.xxl)
-                                .clip(RoundedCornerShape(NuvioTheme.radii.xs)),
+                                .clip(logoShape),
                             contentScale = ContentScale.Fit
                         )
                     }

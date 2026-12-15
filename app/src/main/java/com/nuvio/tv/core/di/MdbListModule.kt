@@ -1,7 +1,6 @@
 package com.nuvio.tv.core.di
 
 import com.nuvio.tv.BuildConfig
-import com.nuvio.tv.core.network.NoDelaySocketFactory
 import com.nuvio.tv.core.profile.ProfileScopedCredentialStore
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.data.local.ProfileDataStore
@@ -50,13 +49,20 @@ object MdbListModule {
 
     @Provides
     @Singleton
-    fun http(configuration: MdbListConfiguration): MdbListHttpClient = MdbListHttpClient(
+    fun http(
+        configuration: MdbListConfiguration,
+        okHttpClient: OkHttpClient
+    ): MdbListHttpClient = MdbListHttpClient(
         OkHttpMdbListEngine(
-            OkHttpClient.Builder()
-                .socketFactory(NoDelaySocketFactory)
+            okHttpClient.newBuilder()
+                .cache(null)
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(30, TimeUnit.SECONDS)
                 .callTimeout(45, TimeUnit.SECONDS)
+                .apply {
+                    interceptors().clear()
+                    networkInterceptors().clear()
+                }
                 .build(),
             configuration
         )

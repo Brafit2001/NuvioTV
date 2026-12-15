@@ -2,6 +2,7 @@ package com.nuvio.tv.core.debrid
 
 import com.nuvio.tv.data.local.DebridSettingsDataStore
 import com.nuvio.tv.domain.model.AddonStreams
+import com.nuvio.tv.domain.model.DebridSettings
 import com.nuvio.tv.domain.model.Stream
 import com.nuvio.tv.domain.model.StreamDebridCacheState
 import com.nuvio.tv.domain.model.StreamDebridCacheStatus
@@ -14,8 +15,11 @@ class LocalDebridAvailabilityService @Inject constructor(
     private val dataStore: DebridSettingsDataStore,
     private val localDebridService: LocalDebridService
 ) {
-    suspend fun markChecking(groups: List<AddonStreams>): List<AddonStreams> {
-        val account = cacheCheckAccount() ?: return groups
+    suspend fun markChecking(
+        groups: List<AddonStreams>,
+        settingsOverride: DebridSettings? = null
+    ): List<AddonStreams> {
+        val account = cacheCheckAccount(settingsOverride) ?: return groups
         return groups.updateAvailabilityStatus { stream ->
             if (stream.localAvailabilityHash() == null || stream.debridCacheStatus?.state == StreamDebridCacheState.CACHED) {
                 stream
@@ -31,8 +35,11 @@ class LocalDebridAvailabilityService @Inject constructor(
         }
     }
 
-    suspend fun annotateCachedAvailability(groups: List<AddonStreams>): List<AddonStreams> {
-        val account = cacheCheckAccount() ?: return groups
+    suspend fun annotateCachedAvailability(
+        groups: List<AddonStreams>,
+        settingsOverride: DebridSettings? = null
+    ): List<AddonStreams> {
+        val account = cacheCheckAccount(settingsOverride) ?: return groups
         val hashes = groups.flatMap { group ->
             group.streams.mapNotNull { stream ->
                 stream.localAvailabilityHash()
@@ -78,8 +85,10 @@ class LocalDebridAvailabilityService @Inject constructor(
         return localDebridService.isCached(account, hash)
     }
 
-    private suspend fun cacheCheckAccount(): DebridServiceCredential? {
-        val settings = dataStore.settings.first()
+    private suspend fun cacheCheckAccount(
+        settingsOverride: DebridSettings? = null
+    ): DebridServiceCredential? {
+        val settings = settingsOverride ?: dataStore.settings.first()
         if (!settings.canResolvePlayableLinks) return null
         return settings.activeResolverCredential
             ?.takeIf { credential -> credential.provider.supports(DebridProviderCapability.LocalTorrentCacheCheck) }

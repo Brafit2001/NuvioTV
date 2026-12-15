@@ -80,11 +80,14 @@ import com.nuvio.tv.data.local.LibassRenderMode
 import com.nuvio.tv.data.local.PlayerSettings
 import com.nuvio.tv.data.repository.PlaybackIssueErrorInput
 import com.nuvio.tv.domain.model.Subtitle
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.SocketTimeoutException
 import kotlin.math.min
@@ -127,7 +130,8 @@ private suspend fun PlayerRuntimeController.resolveCurrentStreamMimeType(
     )
 }
 
-private fun PlayerRuntimeController.disposeExoPlayerBeforeRebuild() {
+private fun PlayerRuntimeController.disposeExoPlayerBeforeRebuild(): Boolean {
+    val hadExistingPlayer = _exoPlayer != null
     notifyAudioSessionUpdate(false)
     releaseMediaSession()
     _exoPlayer?.let { player ->
@@ -142,6 +146,7 @@ private fun PlayerRuntimeController.disposeExoPlayerBeforeRebuild() {
     }
     _exoPlayer = null
     playbackSpeedAwareAudioSink = null
+    return hadExistingPlayer
 }
 
 /**
@@ -169,6 +174,11 @@ internal fun PlayerRuntimeController.initializePlayer(
     if (url.isEmpty()) {
         _uiState.update { it.copy(error = context.getString(R.string.player_error_no_stream_url), showLoadingOverlay = false) }
         return
+    }
+    movieAudio?.let {
+        it.timeout?.cancel()
+        it.ready = false
+        it.attemptedIndex = null
     }
     mpvMediaLoadPrepared = false
     val afrPreflightToken = afrPreflightGate.token()
@@ -210,7 +220,12 @@ internal fun PlayerRuntimeController.initializePlayer(
             currentBitrateAwareLoadControl = null
             configuredBackBufferMs = 0
 
-            val playerSettings = playerSettingsDataStore.playerSettings.first()
+            val (playerSettings, deviceAspectMode, tunneledSurfaceFill) = coroutineScope {
+                val settingsDef = async { playerSettingsDataStore.playerSettings.first() }
+                val aspectDef = async { deviceLocalPlayerPreferences.aspectMode.first() }
+                val fillDef = async { deviceLocalPlayerPreferences.tunneledSurfaceFill.first() }
+                Triple(settingsDef.await(), aspectDef.await(), fillDef.await())
+            }
             currentPlayerSettingsForReport = playerSettings
             rememberAudioDelayPerDeviceEnabled = playerSettings.rememberAudioDelayPerDevice
             // Always watch output-device changes so Bluetooth connect/disconnect can switch
@@ -232,7 +247,7 @@ internal fun PlayerRuntimeController.initializePlayer(
             // Re-apply on every (re)initialization without dropping the user's tweak on the current stream.
             applyEffectiveAudioDelay()
             cachedDecoderPriority = playerSettings.decoderPriority
-            val preferredAudioLanguages = resolvePreferredAudioLanguages(
+            val preferredAudioLanguages = movieAudio?.let { listOf(it.language) } ?: resolvePreferredAudioLanguages(
                 preferredAudioLanguage = playerSettings.preferredAudioLanguage,
                 secondaryPreferredAudioLanguage = playerSettings.secondaryPreferredAudioLanguage,
                 deviceLanguages = resolveDeviceAudioLanguages(),
@@ -263,8 +278,6 @@ internal fun PlayerRuntimeController.initializePlayer(
                 startPositionMs = null
             )
             flushPendingPlaybackRawEventLines()
-            val deviceAspectMode = deviceLocalPlayerPreferences.aspectMode.first()
-            val tunneledSurfaceFill = deviceLocalPlayerPreferences.tunneledSurfaceFill.first()
             _uiState.update {
                 it.copy(
                     internalPlayerEngine = effectiveInternalPlayerEngine,
@@ -390,7 +403,9 @@ internal fun PlayerRuntimeController.initializePlayer(
             // DV7 to DV8.1 libdovi probe — only runs when the effective mode requests it.
             val dv7ToDv81SettingActive = effectiveDv7Mode == Dv7HandlingMode.DV81_LIBDOVI
             val dv7ToDv81Probe = if (dv7ToDv81SettingActive) {
-                DoviBridge.probeRealtimeConversionSupport(url)
+                withContext(Dispatchers.Default) {
+                    DoviBridge.probeRealtimeConversionSupport(url)
+                }
             } else {
                 val reason = when (effectiveDv7Mode) {
                     Dv7HandlingMode.HDR10_BASE_LAYER -> "hdr10-base-layer-mode"
@@ -608,6 +623,11 @@ internal fun PlayerRuntimeController.initializePlayer(
             mediaSourceFactory.vodCacheSizeMode = playerSettings.vodCacheSizeMode
             mediaSourceFactory.vodCacheSizeMb = playerSettings.vodCacheSizeMb
             mediaSourceFactory.nativeEngineEnabled = playerSettings.nuvioPerformanceModeEnabled
+            val vodCachePrewarmJob = if (mediaSourceFactory.vodCacheEnabled) {
+                async(Dispatchers.IO) { mediaSourceFactory.prewarmVodCache() }
+            } else {
+                null
+            }
 
             mediaSourceFactory.nuvioPerformanceModeEnabled = playerSettings.nuvioPerformanceModeEnabled
             if (playerSettings.parallelNetworkEnabled && !isTorrentStream) {
@@ -1023,8 +1043,11 @@ internal fun PlayerRuntimeController.initializePlayer(
                     .build()
             }
 
-            disposeExoPlayerBeforeRebuild()
-            delay(PLAYER_REBUILD_SETTLE_DELAY_MS)
+            val hadExistingPlayer = disposeExoPlayerBeforeRebuild()
+            if (hadExistingPlayer) {
+                delay(PLAYER_REBUILD_SETTLE_DELAY_MS)
+            }
+            vodCachePrewarmJob?.await()
             if (!afrPreflightGate.isCurrent(afrPreflightToken)) return@launch
             // Left the foreground while preparing: build on return instead of claiming a decoder
             // the foreground app may need. The resume rebuild uses currentStreamUrl.
@@ -1169,7 +1192,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                         seekSourceLogJob?.cancel()
                         seekSourceLogJob = scope.launch {
                             delay(SEEK_SOURCE_SETTLE_MS)
-                            val heldForTitle = mediaSourceFactory.vodCacheBytesForKey(
+                            val heldForTitle = mediaSourceFactory.vodCacheBytesForKeyOffMain(
                                 currentStreamCacheKey,
                                 currentStreamUrl
                             )
@@ -1310,10 +1333,10 @@ internal fun PlayerRuntimeController.initializePlayer(
                                     if (_uiState.value.postPlayDismissedForCurrentEpisode) {
                                         _uiState.update { it.copy(postPlayDismissedForCurrentEpisode = false) }
                                     }
-                                    if (action.setPlayWhenReady) {
+                                    if (action.setPlayWhenReady && movieAudio == null) {
                                         playWhenReady = true
                                     }
-                                    if (action.callPlay) {
+                                    if (action.callPlay && movieAudio == null) {
                                         play()
                                     }
                                     finishLoadingDiagnostics("first_frame_ready")
@@ -1331,23 +1354,23 @@ internal fun PlayerRuntimeController.initializePlayer(
                                     if (!firstFrameAlreadyRendered) loadExoChapters()
                                 }
                                 is PlayerStartupPlaybackPolicy.ReadyAction.ColdStartPrime -> {
-                                    if (action.setPlayWhenReady) {
+                                    if (action.setPlayWhenReady && movieAudio == null) {
                                         playWhenReady = true
                                     }
-                                    if (action.callPlay) {
+                                    if (action.callPlay && movieAudio == null) {
                                         play()
                                     }
                                 }
                                 is PlayerStartupPlaybackPolicy.ReadyAction.PreFirstFrameResume -> {
-                                    if (action.setPlayWhenReady) {
+                                    if (action.setPlayWhenReady && movieAudio == null) {
                                         playWhenReady = true
                                     }
-                                    if (action.callPlay) {
+                                    if (action.callPlay && movieAudio == null) {
                                         play()
                                     }
                                 }
                                 is PlayerStartupPlaybackPolicy.ReadyAction.PostFirstFrameResume -> {
-                                    if (action.callPlay) {
+                                    if (action.callPlay && movieAudio == null) {
                                         play()
                                     }
                                 }
@@ -1373,6 +1396,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                             if (!NuvioExoPlayerPerformanceHelper.shouldGuardTrackRebuild() || !hasRenderedFirstFrame) {
                                 trackSelectionParameters = trackSelectionParameters.buildUpon().build()
                             }
+                            movieAudioReady()
                             maybeScheduleFirstFrameWatchdog()
                         } else if (playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE) {
                             cancelFirstFrameWatchdog()
@@ -1443,6 +1467,7 @@ internal fun PlayerRuntimeController.initializePlayer(
 
                     override fun onTracksChanged(tracks: Tracks) {
                         updateAvailableTracks(tracks)
+                        verifyMovieAudio()
                     }
 
                     override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
@@ -1463,7 +1488,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                         updateAudioControlAvailability()
                         // Start playback now that the first video frame is
                         // visible: audio and video begin in sync.
-                        if (!startPaused && !userPausedManually) {
+                        if (!startPaused && !userPausedManually && movieAudio == null) {
                             playWhenReady = true
                             play()
                         }
@@ -1699,6 +1724,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                              error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
                              error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
                              error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED)
+                        if (tryNextMovieAudioSource()) return
                         _uiState.update {
                             it.copy(
                                 error = detailedError,
@@ -1978,13 +2004,23 @@ internal suspend fun PlayerRuntimeController.resolveAutoInternalPlayerEngine(): 
 
         if (hasAnimeId) return InternalPlayerEngine.MVP_PLAYER
 
-        metaFetchJob?.let { job ->
-            withTimeoutOrNull(3000L) { job.join() }
+        val cachedMeta = if (metaGenres.isEmpty() && metaCountry == null) {
+            val id = contentId?.takeIf { it.isNotBlank() }
+            val type = contentType?.takeIf { it.isNotBlank() }
+            if (id != null && type != null) {
+                metaRepository.getCachedMeta(type = type, id = id)
+            } else {
+                null
+            }
+        } else {
+            null
         }
+        val genres = metaGenres.ifEmpty { cachedMeta?.genres.orEmpty() }
+        val country = metaCountry ?: cachedMeta?.country
 
-        val hasAnimeGenre = metaGenres.any { it.equals("anime", ignoreCase = true) }
-        val isAnimationFromJapan = (metaGenres.any { it.equals("animation", ignoreCase = true) } &&
-                metaCountry?.contains("Japan", ignoreCase = true) == true)
+        val hasAnimeGenre = genres.any { it.equals("anime", ignoreCase = true) }
+        val isAnimationFromJapan = (genres.any { it.equals("animation", ignoreCase = true) } &&
+                country?.contains("Japan", ignoreCase = true) == true)
 
         val isAnime = hasAnimeGenre || isAnimationFromJapan
 

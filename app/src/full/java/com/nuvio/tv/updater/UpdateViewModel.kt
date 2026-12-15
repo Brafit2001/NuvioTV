@@ -15,6 +15,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +26,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val TAG = "UpdateInstall"
+private const val STARTUP_UPDATE_CHECK_DELAY_MS = 6_000L
 
 data class UpdateUiState(
     val isChecking: Boolean = false,
@@ -59,7 +61,7 @@ class UpdateViewModel @Inject constructor(
     private var updateCheckJob: Job? = null
 
     init {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val enabled = updatePreferences.updateBannerEnabled.first()
             val channel = updatePreferences.getOrInitializeUpdateChannel()
             val autoInstallEnabled = updatePreferences.autoInstallEnabled.first()
@@ -76,7 +78,12 @@ class UpdateViewModel @Inject constructor(
             consumeAutoInstalledUpdate()
             syncBackgroundJobs()
             if (enabled && !BuildConfig.IS_DEBUG_BUILD) {
-                checkForUpdates(force = false, showNoUpdateFeedback = false)
+                delay(STARTUP_UPDATE_CHECK_DELAY_MS)
+                withContext(Dispatchers.Main) {
+                    if (_uiState.value.updateBannerEnabled && updateCheckJob == null) {
+                        checkForUpdates(force = false, showNoUpdateFeedback = false)
+                    }
+                }
             }
         }
     }

@@ -99,11 +99,7 @@ class WatchedItemsSyncService @Inject constructor(
         return withJwtRefreshRetry {
             postgrest.rpc("sync_pull_watched_items_delta", params).decodeList<SupabaseWatchedItemEvent>()
         }.also { events ->
-            val firstEvent = events.firstOrNull()?.eventId
-            val lastEvent = events.lastOrNull()?.eventId
-            val upserts = events.count { it.operation.equals(WATCHED_ITEM_EVENT_UPSERT, ignoreCase = true) }
-            val deletes = events.count { it.operation.equals(WATCHED_ITEM_EVENT_DELETE, ignoreCase = true) }
-            Log.d(TAG, "pullDeltaPage: received ${events.size} events for profile $profileId first=$firstEvent last=$lastEvent upserts=$upserts deletes=$deletes")
+            Log.d(TAG, "pullDeltaPage: received ${events.size} events for profile $profileId")
         }
     }
 
@@ -277,10 +273,9 @@ class WatchedItemsSyncService @Inject constructor(
         return try {
             val deltaInitialized = watchedItemsPreferences.isDeltaInitialized(profileId)
             val deltaCursor = watchedItemsPreferences.getDeltaCursor(profileId)
-            val localCount = watchedItemsPreferences.getAllItems(profileId).size
             Log.d(
                 TAG,
-                "syncDeltaFromRemote: start profile=$profileId localCount=$localCount deltaInitialized=$deltaInitialized cursor=$deltaCursor"
+                "syncDeltaFromRemote: start profile=$profileId deltaInitialized=$deltaInitialized cursor=$deltaCursor"
             )
             if (!shouldUseSupabaseWatchProgressSync(profileId)) {
                 Log.d(TAG, "Using tracking provider watch progress, skipping watched items delta pull")
@@ -302,7 +297,7 @@ class WatchedItemsSyncService @Inject constructor(
                 return Result.success(snapshotResult)
             }
 
-            var cursor = watchedItemsPreferences.getDeltaCursor(profileId)
+            var cursor = deltaCursor
             var totalUpserts = 0
             var totalDeletes = 0
             var page = 1
@@ -358,8 +353,7 @@ class WatchedItemsSyncService @Inject constructor(
                 page++
             }
 
-            val finalLocalCount = watchedItemsPreferences.getAllItems(profileId).size
-            Log.d(TAG, "syncDeltaFromRemote: finished profile=$profileId appliedUpserts=$totalUpserts appliedDeletes=$totalDeletes cursor=$cursor finalLocalCount=$finalLocalCount")
+            Log.d(TAG, "syncDeltaFromRemote: finished profile=$profileId appliedUpserts=$totalUpserts appliedDeletes=$totalDeletes cursor=$cursor")
             Result.success(
                 WatchedItemsRemoteSyncResult(
                     upsertedItems = totalUpserts,
@@ -391,8 +385,7 @@ class WatchedItemsSyncService @Inject constructor(
         if (resetDeltaState) {
             watchedItemsPreferences.setDeltaState(0L, initialized = false, profileId = profileId)
         }
-        val finalLocalCount = watchedItemsPreferences.getAllItems(profileId).size
-        Log.d(TAG, "pullSnapshotFromRemote: applied ${remoteWatchedItems.size} snapshot items for profile $profileId finalLocalCount=$finalLocalCount preservedLocal=$hadUnsyncedItems resetDeltaState=$resetDeltaState")
+        Log.d(TAG, "pullSnapshotFromRemote: applied ${remoteWatchedItems.size} snapshot items for profile $profileId preservedLocal=$hadUnsyncedItems resetDeltaState=$resetDeltaState")
         return WatchedItemsRemoteSyncResult(
             upsertedItems = remoteWatchedItems.size,
             deletedItems = 0,

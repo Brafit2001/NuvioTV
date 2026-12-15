@@ -141,8 +141,15 @@ internal fun ModernHeroMediaLayer(
     val rawBackdrop by remember { derivedStateOf { heroBackdrop() } }
     val enriching by remember { derivedStateOf { enrichmentActive() } }
     var displayedBackdrop by remember { mutableStateOf(HeroBackdropState.lastDisplayedUrl ?: heroBackdrop()) }
-    if (rawBackdrop != null && rawBackdrop != displayedBackdrop && !enriching) {
-        displayedBackdrop = rawBackdrop!!
+    LaunchedEffect(rawBackdrop, enriching) {
+        val target = rawBackdrop ?: return@LaunchedEffect
+        if (enriching || target == displayedBackdrop) return@LaunchedEffect
+        if (displayedBackdrop == null) {
+            displayedBackdrop = target
+        } else {
+            delay(130L)
+            displayedBackdrop = target
+        }
     }
     val imageModel = remember(
         localContext,
@@ -153,6 +160,7 @@ internal fun ModernHeroMediaLayer(
         displayedBackdrop?.let {
             ImageRequest.Builder(localContext)
                 .data(it)
+                .memoryCacheKey("hero_${it}_${requestWidthPx}x${requestHeightPx}")
                 .size(width = requestWidthPx, height = requestHeightPx)
                 .build()
         }
@@ -174,7 +182,6 @@ internal fun ModernHeroMediaLayer(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        compositingStrategy = CompositingStrategy.Offscreen
                         alpha = 1f - transitionProgressState.value
                     },
                 contentScale = ContentScale.Crop,
@@ -218,7 +225,6 @@ internal fun ModernHeroGradientLayer(
     Box(
         modifier = modifier
             .graphicsLayer {
-                compositingStrategy = CompositingStrategy.Offscreen
                 alpha = if (isTrailerPlayingFullScreen()) 0f else 1f
             }
             .drawWithCache {
@@ -380,6 +386,7 @@ private fun HeroTitleContent(
         preview.logo?.let {
             ImageRequest.Builder(context)
                 .data(it)
+                .memoryCacheKey("hero_logo_${it}_${logoMaxWidthPx}x${logoHeightPx}")
                 .crossfade(true)
                 .size(width = logoMaxWidthPx, height = logoHeightPx)
                 .build()
@@ -388,7 +395,7 @@ private fun HeroTitleContent(
     // Same idea as in HeroTitleBlock: only a flip of the result should recompose this content.
     val latestTrailerPlaying = rememberUpdatedState(trailerPlaying)
     val trailerPlayingValue by remember { derivedStateOf { latestTrailerPlaying.value() } }
-    val metaAlpha by animateFloatAsState(
+    val metaAlphaState = animateFloatAsState(
         targetValue = if (trailerPlayingValue) 0f else 1f,
         animationSpec = tween(durationMillis = 480),
         label = "heroMetaFade"
@@ -488,7 +495,7 @@ private fun HeroTitleContent(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .graphicsLayer { alpha = metaAlpha },
+                .graphicsLayer { alpha = metaAlphaState.value },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(metaSpacing)
         ) {
@@ -568,7 +575,7 @@ private fun HeroTitleContent(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .graphicsLayer { alpha = metaAlpha },
+                    .graphicsLayer { alpha = metaAlphaState.value },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(metaSpacing)
             ) {
@@ -670,7 +677,7 @@ private fun HeroTitleContent(
                 maxLines = descriptionMaxLines,
                 autoScrollEnabled = descriptionAutoScrollEnabled,
                 paused = trailerPlaying,
-                modifier = Modifier.graphicsLayer { alpha = metaAlpha }
+                modifier = Modifier.graphicsLayer { alpha = metaAlphaState.value }
             )
         }
     }

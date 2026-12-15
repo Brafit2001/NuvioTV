@@ -396,23 +396,29 @@ private fun HeroSection(
             val bgCardColor = NuvioTheme.colors.SurfaceVariant
             val bgPainter = remember(bgCardColor) { androidx.compose.ui.graphics.painter.ColorPainter(bgCardColor) }
             val photo = person.profilePhoto
+            val context = LocalContext.current
+            val density = LocalDensity.current
+            val portraitWidthPx = remember(density) { with(density) { 160.dp.roundToPx() } }
+            val portraitHeightPx = remember(density) { with(density) { 240.dp.roundToPx() } }
+            val portraitRequest = remember(context, photo, portraitWidthPx, portraitHeightPx) {
+                photo?.takeIf { it.isNotBlank() }?.let { url ->
+                    ImageRequest.Builder(context)
+                        .data(url)
+                        .crossfade(true)
+                        .size(width = portraitWidthPx, height = portraitHeightPx)
+                        .build()
+                }
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .clip(RoundedCornerShape(NuvioTheme.radii.xl))
-                    .then(if (photo.isNullOrBlank()) Modifier.background(bgCardColor) else Modifier),
+                    .then(if (portraitRequest == null) Modifier.background(bgCardColor) else Modifier),
                 contentAlignment = Alignment.Center
             ) {
-                if (!photo.isNullOrBlank()) {
+                if (portraitRequest != null) {
                     AsyncImage(
-                        model = ImageRequest.Builder(LocalContext.current)
-                            .data(photo)
-                            .crossfade(true)
-                            .size(
-                                width = with(LocalDensity.current) { 160.dp.roundToPx() },
-                                height = with(LocalDensity.current) { 240.dp.roundToPx() }
-                            )
-                            .build(),
+                        model = portraitRequest,
                         contentDescription = person.name,
                         modifier = Modifier.fillMaxSize(),
                         placeholder = bgPainter,
@@ -609,7 +615,8 @@ private fun FilmographyRow(
     ) {
         itemsIndexed(
             items = credits,
-            key = { _, item -> item.id + item.name }
+            key = { _, item -> item.id + item.name },
+            contentType = { _, _ -> "filmography_card" }
         ) { index, item ->
             val isRestoreTarget = item.id == restoreItemId
             val isFirstItem = index == 0

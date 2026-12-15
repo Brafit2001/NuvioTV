@@ -49,12 +49,14 @@ import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 private const val CW_MAX_RECENT_PROGRESS_ITEMS = 300
 private const val CW_MAX_NEXT_UP_LOOKUPS = 32
 private const val CW_MAX_NEXT_UP_CONCURRENCY = 4
 private const val CW_MAX_ENRICHMENT_CONCURRENCY = 4
 private const val CW_PROGRESS_DEBOUNCE_MS = 500L
+private const val CW_PARTIAL_PUBLISH_THROTTLE_MS = 300L
 
 private data class ProgressSnapshot(
     val items: List<WatchProgress>,
@@ -322,6 +324,7 @@ internal fun HomeViewModel.loadContinueWatchingPipeline() {
                 hasLoadedRemoteProgress = hasLoadedRemoteProgress
             )
         }.debounce(CW_PROGRESS_DEBOUNCE_MS).holdWhilePlayerOpen().collectLatest { snapshot ->
+            withContext(Dispatchers.Default) {
             val debug = CwDebugSession()
             val pipelineProfileId = profileManager.activeProfileId.value
             try {
@@ -619,6 +622,7 @@ internal fun HomeViewModel.loadContinueWatchingPipeline() {
                 debug.markPhase("build-next-up")
                 val nextUpStartMs = SystemClock.elapsedRealtime()
                 val publishedPartialNextUpCount = AtomicInteger(0)
+                val lastPartialPublishAtMs = AtomicLong(0L)
                 val partialPublishMutex = Mutex()
                 val nextUpItems = buildLightweightNextUpItems(
                     allProgress = recentItems,
@@ -631,8 +635,12 @@ internal fun HomeViewModel.loadContinueWatchingPipeline() {
                     onPartialUpdate = { partialNextUpItems ->
                         partialPublishMutex.withLock {
                             val partialCount = partialNextUpItems.size
-                            if (partialCount > publishedPartialNextUpCount.get()) {
+                            val nowMs = SystemClock.elapsedRealtime()
+                            val lastPublishMs = lastPartialPublishAtMs.get()
+                            val throttleElapsed = lastPublishMs == 0L || (nowMs - lastPublishMs) >= CW_PARTIAL_PUBLISH_THROTTLE_MS
+                            if (partialCount > publishedPartialNextUpCount.get() && throttleElapsed) {
                                 publishedPartialNextUpCount.set(partialCount)
+                                lastPartialPublishAtMs.set(nowMs)
                                 val freshIds = partialNextUpItems.map { it.info.contentId }.toSet()
                                 val cachedPartialNextUp = partialNextUpItems.map { nextUp ->
                                     val cached = cachedEnrichmentFromNextUp[nextUp.info.contentId]
@@ -1211,6 +1219,7 @@ internal fun HomeViewModel.loadContinueWatchingPipeline() {
             } catch (cancelled: CancellationException) {
                 debug.logSummary(cancelled = true)
                 throw cancelled
+            }
             }
         }
     }

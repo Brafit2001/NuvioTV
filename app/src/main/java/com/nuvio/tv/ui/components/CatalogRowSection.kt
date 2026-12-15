@@ -153,7 +153,7 @@ fun CatalogRowSection(
         }
     }
 
-    val seeAllCardShape = RoundedCornerShape(posterCardStyle.cornerRadius)
+    val seeAllCardShape = remember(posterCardStyle.cornerRadius) { RoundedCornerShape(posterCardStyle.cornerRadius) }
     val internalRowFocusRequester = remember { FocusRequester() }
     val resolvedRowFocusRequester = rowFocusRequester ?: internalRowFocusRequester
     val itemFocusRequestersByKey = remember { mutableMapOf<String, FocusRequester>() }
@@ -224,6 +224,8 @@ fun CatalogRowSection(
     val latestOnItemLongPress by rememberUpdatedState(onItemLongPress)
     val latestOnItemFocused by rememberUpdatedState(onItemFocused)
     val latestOnRequestTrailerPreview by rememberUpdatedState(onRequestTrailerPreview)
+    val latestTrailerPreviewUrls = rememberUpdatedState(trailerPreviewUrls)
+    val latestTrailerPreviewAudioUrls = rememberUpdatedState(trailerPreviewAudioUrls)
 
     LaunchedEffect(catalogRow.items) {
         val validKeys = catalogRow.items.mapIndexedTo(mutableSetOf()) { index, item ->
@@ -426,6 +428,13 @@ fun CatalogRowSection(
                     }
                 }
 
+                val itemTrailerPreviewUrl by remember(item.id) {
+                    derivedStateOf { latestTrailerPreviewUrls.value[item.id] }
+                }
+                val itemTrailerPreviewAudioUrl by remember(item.id) {
+                    derivedStateOf { latestTrailerPreviewAudioUrls.value[item.id] }
+                }
+
                 ContentCard(
                     item = item,
                     posterCardStyle = posterCardStyle,
@@ -436,8 +445,8 @@ fun CatalogRowSection(
                     focusedPosterBackdropExpandDelaySeconds = focusedPosterBackdropExpandDelaySeconds,
                     focusedPosterBackdropTrailerEnabled = focusedPosterBackdropTrailerEnabled,
                     focusedPosterBackdropTrailerMuted = focusedPosterBackdropTrailerMuted,
-                    trailerPreviewUrl = trailerPreviewUrls[item.id],
-                    trailerPreviewAudioUrl = trailerPreviewAudioUrls[item.id],
+                    trailerPreviewUrl = itemTrailerPreviewUrl,
+                    trailerPreviewAudioUrl = itemTrailerPreviewAudioUrl,
                     onRequestTrailerPreview = latestOnRequestTrailerPreview,
                     isWatched = latestIsItemWatched(item),
                     onFocus = onFocusStable,

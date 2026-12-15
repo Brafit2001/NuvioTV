@@ -2,7 +2,6 @@ package com.nuvio.tv.core.di
 
 import android.os.Build
 import com.nuvio.tv.BuildConfig
-import com.nuvio.tv.core.network.NoDelaySocketFactory
 import com.nuvio.tv.core.profile.ProfileScopedCredentialStore
 import com.nuvio.tv.core.sync.SyncClientIdentity
 import com.nuvio.tv.data.local.ProfileDataStore
@@ -32,13 +31,18 @@ object MediaServerModule {
     fun repository(
         persistence: AndroidServerPersistence,
         identity: SyncClientIdentity,
-        profileDataStore: ProfileDataStore
+        profileDataStore: ProfileDataStore,
+        okHttpClient: OkHttpClient
     ): ServerRepository {
-        val http = OkHttpClient.Builder()
-            .socketFactory(NoDelaySocketFactory)
+        val http = okHttpClient.newBuilder()
+            .cache(null)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .callTimeout(45, TimeUnit.SECONDS)
+            .apply {
+                interceptors().clear()
+                networkInterceptors().clear()
+            }
             .build()
         val clientIdentity = ServerClientIdentity(
             device = Build.MODEL.orEmpty().ifBlank { "Android TV" },

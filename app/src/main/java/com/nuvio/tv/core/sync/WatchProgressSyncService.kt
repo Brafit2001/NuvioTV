@@ -98,11 +98,7 @@ class WatchProgressSyncService @Inject constructor(
         return withJwtRefreshRetry {
             postgrest.rpc("sync_pull_watch_progress_delta", params).decodeList<SupabaseWatchProgressEvent>()
         }.also { events ->
-            val firstEvent = events.firstOrNull()?.eventId
-            val lastEvent = events.lastOrNull()?.eventId
-            val upserts = events.count { it.operation.equals(WATCH_PROGRESS_EVENT_UPSERT, ignoreCase = true) }
-            val deletes = events.count { it.operation.equals(WATCH_PROGRESS_EVENT_DELETE, ignoreCase = true) }
-            Log.d(TAG, "pullDeltaPage: received ${events.size} progress events for profile $profileId first=$firstEvent last=$lastEvent upserts=$upserts deletes=$deletes")
+            Log.d(TAG, "pullDeltaPage: received ${events.size} progress events for profile $profileId")
         }
     }
 
@@ -167,9 +163,6 @@ class WatchProgressSyncService @Inject constructor(
                     !ServerItemRef.isServerId(progress.contentId)
             }
             Log.d(TAG, "pushToRemote: ${rawEntries.size} pending entries, ${entries.size} canonical entries to push for profile $profileId")
-            entries.forEach { (key, progress) ->
-                Log.d(TAG, "  push entry: key=$key contentId=${progress.contentId} type=${progress.contentType} pos=${progress.position} dur=${progress.duration} lastWatched=${progress.lastWatched}")
-            }
 
             if (entries.isNotEmpty()) {
                 val params = buildJsonObject {
@@ -301,9 +294,6 @@ class WatchProgressSyncService @Inject constructor(
             val remote = response.decodeList<SupabaseWatchProgress>()
 
             Log.d(TAG, "pullFromRemote: fetched ${remote.size} entries from Supabase via RPC for profile $profileId sinceLastWatched=$sinceLastWatched")
-            remote.forEach { entry ->
-                Log.d(TAG, "  pull entry: key=${entry.progressKey} contentId=${entry.contentId} type=${entry.contentType} pos=${entry.position} dur=${entry.duration} lastWatched=${entry.lastWatched}")
-            }
 
             val pulled = remote.map { entry ->
                 entry.progressKey to WatchProgress(
@@ -374,10 +364,9 @@ class WatchProgressSyncService @Inject constructor(
         return try {
             val deltaInitialized = watchProgressPreferences.isDeltaInitialized(profileId)
             val deltaCursor = watchProgressPreferences.getDeltaCursor(profileId)
-            val localCount = watchProgressPreferences.getAllRawEntries(profileId).size
             Log.d(
                 TAG,
-                "syncDeltaFromRemote: start profile=$profileId localCount=$localCount deltaInitialized=$deltaInitialized cursor=$deltaCursor"
+                "syncDeltaFromRemote: start profile=$profileId deltaInitialized=$deltaInitialized cursor=$deltaCursor"
             )
             if (!shouldUseSupabaseWatchProgressSync(profileId)) {
                 Log.d(TAG, "Using tracking provider watch progress, skipping watch progress delta pull")
@@ -403,8 +392,7 @@ class WatchProgressSyncService @Inject constructor(
                     profileId = profileId
                 )
                 watchProgressPreferences.setDeltaState(cursorBeforeSnapshot, initialized = true, profileId = profileId)
-                val finalLocalCount = watchProgressPreferences.getAllRawEntries(profileId).size
-                Log.d(TAG, "syncDeltaFromRemote: initialized cursor $cursorBeforeSnapshot with ${remoteEntries.size} snapshot entries for profile $profileId finalLocalCount=$finalLocalCount preservedLocal=$hadUnsyncedProgress")
+                Log.d(TAG, "syncDeltaFromRemote: initialized cursor $cursorBeforeSnapshot with ${remoteEntries.size} snapshot entries for profile $profileId preservedLocal=$hadUnsyncedProgress")
                 return Result.success(
                     WatchProgressRemoteSyncResult(
                         upsertedEntries = remoteEntries.size,
@@ -474,9 +462,8 @@ class WatchProgressSyncService @Inject constructor(
                 page++
             }
 
-            val finalLocalCount = watchProgressPreferences.getAllRawEntries(profileId).size
             preservedLocalItems = preservedLocalItems || mutationStore.hasPendingProgressMutations(profileId)
-            Log.d(TAG, "syncDeltaFromRemote: finished profile=$profileId appliedUpserts=$totalUpserts appliedDeletes=$totalDeletes cursor=$cursor finalLocalCount=$finalLocalCount preservedLocal=$preservedLocalItems")
+            Log.d(TAG, "syncDeltaFromRemote: finished profile=$profileId appliedUpserts=$totalUpserts appliedDeletes=$totalDeletes cursor=$cursor preservedLocal=$preservedLocalItems")
             Result.success(
                 WatchProgressRemoteSyncResult(
                     upsertedEntries = totalUpserts,
@@ -507,8 +494,7 @@ class WatchProgressSyncService @Inject constructor(
         if (resetDeltaState) {
             watchProgressPreferences.setDeltaState(0L, initialized = false, profileId = profileId)
         }
-        val finalLocalCount = watchProgressPreferences.getAllRawEntries(profileId).size
-        Log.d(TAG, "pullSnapshotFromRemote: applied ${remoteEntries.size} snapshot entries for profile $profileId finalLocalCount=$finalLocalCount preservedLocal=$hadUnsyncedProgress resetDeltaState=$resetDeltaState")
+        Log.d(TAG, "pullSnapshotFromRemote: applied ${remoteEntries.size} snapshot entries for profile $profileId preservedLocal=$hadUnsyncedProgress resetDeltaState=$resetDeltaState")
         return WatchProgressRemoteSyncResult(
             upsertedEntries = remoteEntries.size,
             deletedEntries = 0,

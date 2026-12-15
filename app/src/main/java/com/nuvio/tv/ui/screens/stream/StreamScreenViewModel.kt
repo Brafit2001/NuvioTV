@@ -55,11 +55,19 @@ import com.nuvio.tv.ui.util.localizedGenreLabel
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withTimeoutOrNull
+import com.nuvio.tv.data.local.TrackPreferenceDataStore
+import com.nuvio.tv.data.local.DebridSettingsDataStore
+import com.nuvio.tv.ui.screens.player.MovieAudioFallbacks
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -77,6 +85,7 @@ import javax.inject.Inject
 private const val TAG = "StreamScreenViewModel"
 private const val DIRECT_AUTOPLAY_HARD_TIMEOUT_MS = 60_000L
 private const val STREAM_FILTER_PAGE_SIZE = 100
+private const val STREAM_BADGE_BATCH_SIZE = 50
 
 @HiltViewModel
 class StreamScreenViewModel @Inject constructor(
@@ -85,6 +94,8 @@ class StreamScreenViewModel @Inject constructor(
     private val addonRepository: AddonRepository,
     private val pluginManager: PluginManager,
     private val metaRepository: MetaRepository,
+    private val trackPreferences: TrackPreferenceDataStore,
+    private val debridSettings: DebridSettingsDataStore,
     private val playerSettingsDataStore: PlayerSettingsDataStore,
     private val streamLinkCacheDataStore: StreamLinkCacheDataStore,
     private val streamBadgePresentation: StreamBadgePresentation,
@@ -103,6 +114,7 @@ class StreamScreenViewModel @Inject constructor(
     private val torrentService: TorrentService,
     private val serverStreams: ServerStreams,
     private val serverPlayback: ServerPlayback,
+    private val okHttpClient: okhttp3.OkHttpClient,
     party: com.nuvio.tv.core.party.PartyRepository,
     profileManager: com.nuvio.tv.core.profile.ProfileManager,
     savedStateHandle: SavedStateHandle
@@ -118,8 +130,10 @@ class StreamScreenViewModel @Inject constructor(
     private var pendingCacheSaveJob: Job? = null
     private var streamBadgePresentationJob: Job? = null
     private var streamFilterExpandJob: Job? = null
+    @Volatile
     private var streamFilterFullList: List<Stream> = emptyList()
     private var streamBadgePresentationRequestId = 0L
+    @Volatile
     private var badgedAddonNames: Set<String> = emptySet()
     private var playbackMetaVideos: List<Video>? = null
 
@@ -147,9 +161,9 @@ class StreamScreenViewModel @Inject constructor(
     private val contentLanguage: String? = savedStateHandle.getOptionalString("contentLanguage")
     private val playbackProfileId: Int = savedStateHandle.get<String>("profileId")?.toIntOrNull()
         ?: profileManager.activeProfileId.value
-    private val manualSelection: Boolean = savedStateHandle.get<String>("manualSelection")
-        ?.toBooleanStrictOrNull()
-        ?: false
+    internal val homePlayback = savedStateHandle.getOptionalString("homePlayback")
+    private val manualSelection = homePlayback != null ||
+        savedStateHandle.get<String>("manualSelection")?.toBooleanStrictOrNull() == true
     private val streamCacheKey: String = "${contentType.lowercase()}|$videoId"
     private val partyKey: String = com.nuvio.tv.core.party.partyMediaKey(
         metaType = contentType,
@@ -203,6 +217,46 @@ class StreamScreenViewModel @Inject constructor(
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
+    internal suspend fun audioChoices(streams: List<Stream>): List<MovieAudioChoice> = withContext(Dispatchers.Default) {
+        val settings = debridSettings.settings.first()
+        movieAudioChoices(readyPlaybackSources(streams, settings, p2pEnabled.first()), settings, title)
+    }
+
+    internal suspend fun resolveHomePlayback(pick: String?): StreamPlaybackInfo? {
+        val resume = homePlayback == "resume"
+        val previous = if (resume) streamLinkCacheDataStore.getValid(streamCacheKey, Long.MAX_VALUE) else null
+        val language = if (resume) {
+            trackPreferences.resumeAudio(playbackProfileId, videoId)
+                ?: contentId?.let { trackPreferences.load(it)?.audioLanguage?.let(::audioCode) }
+        } else pick
+        if (resume) uiState.first { it.allStreams.isNotEmpty() || it.sourcesComplete }
+        val state = withTimeoutOrNull(1_500) {
+            uiState.first { state ->
+                state.sourcesComplete || (previous != null && state.allStreams.any(previous::matches))
+            }
+        } ?: uiState.value
+        val p2p = p2pEnabled.first()
+        val sources = withContext(Dispatchers.Default) {
+            val settings = debridSettings.settings.first()
+            val ready = readyPlaybackSources(state.allStreams, settings, p2p)
+            if (resume) resumePlaybackSources(ready, previous, language, settings, title)
+            else movieAudioChoices(ready, settings, title).firstOrNull { it.language == pick }?.streams.orEmpty()
+        }
+        for ((index, stream) in sources.withIndex()) {
+            val info = resolveStreamForPlayback(stream) ?: continue
+            if (info.isExternal || (info.isTorrent && !p2p) || playbackUrlFor(info) == null) continue
+            awaitStreamLinkCacheSave()
+            rememberPlayedPlugin(info.bingeGroup)
+            persistBingeGroupForPlayback(info)
+            onInternalPlayerLaunching()
+            if (language != null) {
+                MovieAudioFallbacks.set(playbackUrlFor(info), playbackProfileId, language, sources.drop(index + 1))
+            }
+            return info.copy(requestedAudio = language)
+        }
+        return null
+    }
+
     val streamBadgeSettings = streamBadgeSettingsDataStore.settings
 
     val playerPreference = playerSettingsDataStore.playerSettings
@@ -233,24 +287,24 @@ class StreamScreenViewModel @Inject constructor(
         // After it completes, it will check for any new addons that arrived.
         if (streamBadgePresentationJob?.isActive == true) return
 
-        streamBadgePresentationJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
-            // Nothing can match without active filters, so skip rebuilding the
-            // stream lists for every chunk.
-            if (!streamBadgePresentation.hasActiveFilters()) {
+        streamBadgePresentationJob = viewModelScope.launch(Dispatchers.Default) {
+            // Read badge rules once up front instead of hitting DataStore per batch.
+            val badgeRules = streamBadgePresentation.readRules()
+            if (!streamBadgePresentation.hasActiveFilters(badgeRules)) {
                 badgedAddonNames = badgedAddonNames + newGroups.map { it.addonName }.toSet()
                 return@launch
             }
             var pending = newGroups
             while (pending.isNotEmpty()) {
                 val allNewStreams = pending.flatMap { it.streams }
-                val chunks = allNewStreams.chunked(5)
-                for (chunk in chunks) {
+                val batches = allNewStreams.chunked(STREAM_BADGE_BATCH_SIZE)
+                for (batch in batches) {
                     ensureActive()
-                    val chunkGroup = AddonStreams(addonName = "", addonLogo = null, streams = chunk)
-                    val badgedChunk = streamBadgePresentation.apply(listOf(chunkGroup))
-                        .firstOrNull()?.streams ?: chunk
+                    val batchGroup = AddonStreams(addonName = "", addonLogo = null, streams = batch)
+                    val badgedBatch = streamBadgePresentation.apply(listOf(batchGroup), badgeRules)
+                        .firstOrNull()?.streams ?: batch
                     ensureActive()
-                    val badgedByKey = badgedChunk.associateBy { it.badgeMergeKey() }
+                    val badgedByKey = badgedBatch.associateBy { it.badgeMergeKey() }
                     updateUiStateIfChanged { state ->
                         val updatedAddonStreams = state.addonStreams.map { group ->
                             group.copy(
@@ -522,174 +576,203 @@ class StreamScreenViewModel @Inject constructor(
             }
 
             val isNativeServerRequest = serverStreams.isNativeRequest(videoId)
-            val serverSourceNames = serverStreams.sources(contentType, videoId, season, episode).map { it.name }
-            val preferredServerNames = serverStreams.preferredSourceNames(contentType, videoId)
-            val installedAddons = if (isNativeServerRequest) {
-                emptyList()
-            } else {
-                addonRepository.getInstalledAddons().first().enabledAddons()
+            val usePersistedBingeGroup = playerSettings.streamAutoPlayPreferBingeGroupForNextEpisode &&
+                playerSettings.streamAutoPlayReuseBingeGroup
+            val (installedAddons, serverSourceNames, preferredServerNames, persistedBingeGroup) = coroutineScope {
+                val addonsDeferred = async {
+                    if (isNativeServerRequest) emptyList()
+                    else addonRepository.getInstalledAddons().first().enabledAddons()
+                }
+                val serverSourcesDeferred = async {
+                    serverStreams.sources(contentType, videoId, season, episode).map { it.name }
+                }
+                val preferredServerDeferred = async {
+                    serverStreams.preferredSourceNames(contentType, videoId)
+                }
+                val bingeGroupDeferred = async {
+                    if (usePersistedBingeGroup) contentId?.let { bingeGroupCacheDataStore.get(it) } else null
+                }
+                Tuple4(
+                    addonsDeferred.await(),
+                    serverSourcesDeferred.await(),
+                    preferredServerDeferred.await(),
+                    bingeGroupDeferred.await()
+                )
             }
             val installedAddonOrder = installedAddons.map { it.displayName }
+            val installedAddonOrderSet = installedAddonOrder.toSet()
             val directDebridSourceNames = emptyList<String>()
             val directDebridAvailable = false
-            val persistedBingeGroup = if (playerSettings.streamAutoPlayPreferBingeGroupForNextEpisode &&
-                playerSettings.streamAutoPlayReuseBingeGroup) {
-                contentId?.let { bingeGroupCacheDataStore.get(it) }
-            } else null
-            val persistedFilename = if (persistedBingeGroup != null) {
-                contentId?.let { bingeGroupCacheDataStore.getFilename(it) }
-            } else null
-            val persistedInfoHash = if (persistedBingeGroup != null) {
-                contentId?.let { bingeGroupCacheDataStore.getInfoHash(it) }
-            } else null
+            val (persistedFilename, persistedInfoHash) = if (persistedBingeGroup != null && contentId != null) {
+                coroutineScope {
+                    val filenameDeferred = async { bingeGroupCacheDataStore.getFilename(contentId) }
+                    val infoHashDeferred = async { bingeGroupCacheDataStore.getInfoHash(contentId) }
+                    filenameDeferred.await() to infoHashDeferred.await()
+                }
+            } else {
+                null to null
+            }
 
-            fun applySuccess(addonStreamGroups: List<AddonStreams>, isAllLoaded: Boolean) {
-                val orderedAddonStreams = StreamAutoPlaySelector.orderAddonStreams(
-                    addonStreamGroups,
-                    installedAddonOrder,
-                    preferredServerNames
-                )
+            suspend fun applySuccess(addonStreamGroups: List<AddonStreams>, isAllLoaded: Boolean) {
+                val stateSnapshot = _uiState.value
+                val computed = withContext(Dispatchers.Default) {
+                    val orderedAddonStreams = StreamAutoPlaySelector.orderAddonStreams(
+                        addonStreamGroups,
+                        installedAddonOrder,
+                        preferredServerNames
+                    )
 
-                // Preserve badges already computed by prior badge jobs so they
-                // don't vanish when repository emits fresh (badge-less) streams.
-                val existingBadgedStreams = _uiState.value.allStreams
-                    .filter { it.badges.isNotEmpty() }
-                    .associateBy { it.badgeMergeKey() }
+                    // Preserve badges already computed by prior badge jobs so they
+                    // don't vanish when repository emits fresh (badge-less) streams.
+                    val existingBadgedStreams = stateSnapshot.allStreams
+                        .filter { it.badges.isNotEmpty() }
+                        .associateBy { it.badgeMergeKey() }
 
-                val mergedAddonStreams = if (existingBadgedStreams.isEmpty()) {
-                    orderedAddonStreams
-                } else {
-                    orderedAddonStreams.map { group ->
-                        group.copy(
-                            streams = group.streams.map { stream ->
-                                val existing = existingBadgedStreams[stream.badgeMergeKey()]
-                                if (existing != null && stream.badges.isEmpty()) {
-                                    stream.copy(badges = existing.badges)
-                                } else {
-                                    stream
+                    val mergedAddonStreams = if (existingBadgedStreams.isEmpty()) {
+                        orderedAddonStreams
+                    } else {
+                        orderedAddonStreams.map { group ->
+                            group.copy(
+                                streams = group.streams.map { stream ->
+                                    val existing = existingBadgedStreams[stream.badgeMergeKey()]
+                                    if (existing != null && stream.badges.isEmpty()) {
+                                        stream.copy(badges = existing.badges)
+                                    } else {
+                                        stream
+                                    }
                                 }
+                            )
+                        }
+                    }
+
+                    val allStreams = mergedAddonStreams.flatMap { it.streams }
+                    val availableAddons = mergedAddonStreams.map { it.addonName }
+
+                    // Early binge group match: if we have a persisted binge group, try to
+                    // match it immediately on every emission without waiting for all addons.
+                    // When a persisted filename is available, prefer binge group + filename first.
+                    val earlyBingeGroupMatch = if (!autoPlayHandledForSession && !resolvedAutoPlayTarget && persistedBingeGroup != null) {
+                        val nextFilename = if (persistedFilename != null) {
+                            val extracted = com.nuvio.tv.core.player.FilenameEpisodeMatcher.extractSeasonEpisode(persistedFilename)
+                            if (extracted != null) {
+                                com.nuvio.tv.core.player.FilenameEpisodeMatcher.buildNextFilename(
+                                    filename = persistedFilename,
+                                    currentSeason = extracted.first,
+                                    currentEpisode = extracted.second,
+                                    nextSeason = season,
+                                    nextEpisode = episode ?: 0
+                                ) ?: persistedFilename
+                            } else {
+                                // No episode pattern (e.g. movie) — match the exact filename.
+                                persistedFilename
                             }
+                        } else null
+                        // Try binge group + filename first
+                        val bingeAndFilename = if (nextFilename != null) {
+                            StreamAutoPlaySelector.selectEarlyBingeGroupMatch(
+                                allStreams.filter { stream ->
+                                    !stream.isExternal() &&
+                                        com.nuvio.tv.core.player.FilenameEpisodeMatcher.matches(
+                                            stream.behaviorHints?.filename, nextFilename
+                                        )
+                                },
+                                persistedBingeGroup
+                            )
+                        } else null
+                        // Try binge group + infoHash when filename match failed or was unavailable
+                        val bingeAndInfoHash = if (bingeAndFilename == null && persistedInfoHash != null) {
+                            StreamAutoPlaySelector.selectEarlyBingeGroupMatch(
+                                allStreams.filter { stream ->
+                                    !stream.isExternal() &&
+                                        stream.infoHash?.equals(persistedInfoHash, ignoreCase = true) == true
+                                },
+                                persistedBingeGroup
+                            )
+                        } else null
+                        // Fall back to binge group alone
+                        bingeAndFilename ?: bingeAndInfoHash ?: StreamAutoPlaySelector.selectAutoPlayStream(
+                            streams = allStreams,
+                            mode = playerSettings.streamAutoPlayMode,
+                            regexPattern = playerSettings.streamAutoPlayRegex,
+                            source = playerSettings.streamAutoPlaySource,
+                            installedAddonNames = installedAddonOrderSet,
+                            selectedAddons = playerSettings.streamAutoPlaySelectedAddons,
+                            selectedPlugins = playerSettings.streamAutoPlaySelectedPlugins,
+                            preferredBingeGroup = persistedBingeGroup,
+                            preferBingeGroupInSelection = true,
+                            bingeGroupOnly = true
+                        )
+                    } else null
+
+                    // Auto-select only after all addons have responded or the
+                    // configured timeout has elapsed. This gives slower addons a
+                    // chance to return higher-quality streams before the selector
+                    // picks from whatever is available.
+                    val shouldAutoSelect = !autoPlayHandledForSession && !resolvedAutoPlayTarget && isAllLoaded
+                    val selectedAutoPlayStream = if (earlyBingeGroupMatch != null) {
+                        earlyBingeGroupMatch
+                    } else if (!shouldAutoSelect) {
+                        null
+                    } else {
+                        StreamAutoPlaySelector.selectAutoPlayStream(
+                            streams = allStreams,
+                            mode = playerSettings.streamAutoPlayMode,
+                            regexPattern = playerSettings.streamAutoPlayRegex,
+                            source = playerSettings.streamAutoPlaySource,
+                            installedAddonNames = installedAddonOrderSet,
+                            selectedAddons = playerSettings.streamAutoPlaySelectedAddons,
+                            selectedPlugins = playerSettings.streamAutoPlaySelectedPlugins,
+                            preferredBingeGroup = persistedBingeGroup,
+                            preferBingeGroupInSelection = persistedBingeGroup != null
                         )
                     }
-                }
 
-                val allStreams = mergedAddonStreams.flatMap { it.streams }
-                val availableAddons = mergedAddonStreams.map { it.addonName }
+                    val currentFilter = stateSnapshot.selectedAddonFilter
+                    val fullFiltered = groupStreamsByProvider(if (currentFilter == null) {
+                        allStreams
+                    } else {
+                        allStreams.filter { it.addonName == currentFilter }
+                    })
 
-                // Early binge group match: if we have a persisted binge group, try to
-                // match it immediately on every emission without waiting for all addons.
-                // When a persisted filename is available, prefer binge group + filename first.
-                val earlyBingeGroupMatch = if (!autoPlayHandledForSession && !resolvedAutoPlayTarget && persistedBingeGroup != null) {
-                    val nextFilename = if (persistedFilename != null) {
-                        val extracted = com.nuvio.tv.core.player.FilenameEpisodeMatcher.extractSeasonEpisode(persistedFilename)
-                        if (extracted != null) {
-                            com.nuvio.tv.core.player.FilenameEpisodeMatcher.buildNextFilename(
-                                filename = persistedFilename,
-                                currentSeason = extracted.first,
-                                currentEpisode = extracted.second,
-                                nextSeason = season,
-                                nextEpisode = episode ?: 0
-                            ) ?: persistedFilename
-                        } else {
-                            // No episode pattern (e.g. movie) — match the exact filename.
-                            persistedFilename
-                        }
-                    } else null
-                    // Try binge group + filename first
-                    val bingeAndFilename = if (nextFilename != null) {
-                        StreamAutoPlaySelector.selectEarlyBingeGroupMatch(
-                            allStreams.filter { stream ->
-                                !stream.isExternal() &&
-                                    com.nuvio.tv.core.player.FilenameEpisodeMatcher.matches(
-                                        stream.behaviorHints?.filename, nextFilename
-                                    )
-                            },
-                            persistedBingeGroup
-                        )
-                    } else null
-                    // Try binge group + infoHash when filename match failed or was unavailable
-                    val bingeAndInfoHash = if (bingeAndFilename == null && persistedInfoHash != null) {
-                        StreamAutoPlaySelector.selectEarlyBingeGroupMatch(
-                            allStreams.filter { stream ->
-                                !stream.isExternal() &&
-                                    stream.infoHash?.equals(persistedInfoHash, ignoreCase = true) == true
-                            },
-                            persistedBingeGroup
-                        )
-                    } else null
-                    // Fall back to binge group alone
-                    bingeAndFilename ?: bingeAndInfoHash ?: StreamAutoPlaySelector.selectAutoPlayStream(
-                        streams = allStreams,
-                        mode = playerSettings.streamAutoPlayMode,
-                        regexPattern = playerSettings.streamAutoPlayRegex,
-                        source = playerSettings.streamAutoPlaySource,
-                        installedAddonNames = installedAddonOrder.toSet(),
-                        selectedAddons = playerSettings.streamAutoPlaySelectedAddons,
-                        selectedPlugins = playerSettings.streamAutoPlaySelectedPlugins,
-                        preferredBingeGroup = persistedBingeGroup,
-                        preferBingeGroupInSelection = true,
-                        bingeGroupOnly = true
-                    )
-                } else null
-
-                // Auto-select only after all addons have responded or the
-                // configured timeout has elapsed. This gives slower addons a
-                // chance to return higher-quality streams before the selector
-                // picks from whatever is available.
-                val shouldAutoSelect = !autoPlayHandledForSession && !resolvedAutoPlayTarget && isAllLoaded
-                val selectedAutoPlayStream = if (earlyBingeGroupMatch != null) {
-                    earlyBingeGroupMatch
-                } else if (!shouldAutoSelect) {
-                    null
-                } else {
-                    StreamAutoPlaySelector.selectAutoPlayStream(
-                        streams = allStreams,
-                        mode = playerSettings.streamAutoPlayMode,
-                        regexPattern = playerSettings.streamAutoPlayRegex,
-                        source = playerSettings.streamAutoPlaySource,
-                        installedAddonNames = installedAddonOrder.toSet(),
-                        selectedAddons = playerSettings.streamAutoPlaySelectedAddons,
-                        selectedPlugins = playerSettings.streamAutoPlaySelectedPlugins,
-                        preferredBingeGroup = persistedBingeGroup,
-                        preferBingeGroupInSelection = persistedBingeGroup != null
+                    ComputedSuccessState(
+                        mergedAddonStreams = mergedAddonStreams,
+                        allStreams = allStreams,
+                        availableAddons = availableAddons,
+                        selectedAutoPlayStream = selectedAutoPlayStream,
+                        fullFiltered = fullFiltered
                     )
                 }
-                if (selectedAutoPlayStream != null) {
+
+                if (computed.selectedAutoPlayStream != null) {
                     resolvedAutoPlayTarget = true
                 }
 
-                val currentFilter = _uiState.value.selectedAddonFilter
-                val fullFiltered = groupStreamsByProvider(if (currentFilter == null) {
-                    allStreams
-                } else {
-                    allStreams.filter { it.addonName == currentFilter }
-                })
-                streamFilterFullList = fullFiltered
+                streamFilterFullList = computed.fullFiltered
                 val currentPageSize = _uiState.value.filteredStreams.size
                 val isFirstLoad = currentPageSize == 0
-                val paginatedStreams = if (isFirstLoad && fullFiltered.size > STREAM_FILTER_PAGE_SIZE) {
-                    fullFiltered.subList(0, STREAM_FILTER_PAGE_SIZE)
+                val paginatedStreams = if (isFirstLoad && computed.fullFiltered.size > STREAM_FILTER_PAGE_SIZE) {
+                    computed.fullFiltered.subList(0, STREAM_FILTER_PAGE_SIZE)
                 } else {
-                    fullFiltered
+                    computed.fullFiltered
                 }
 
                 updateUiStateIfChanged {
                     it.copy(
                         isLoading = false,
-                        addonStreams = mergedAddonStreams,
-                        allStreams = allStreams,
+                        addonStreams = computed.mergedAddonStreams,
+                        allStreams = computed.allStreams,
                         filteredStreams = paginatedStreams,
-                        availableAddons = availableAddons,
+                        availableAddons = computed.availableAddons,
                         sourceChips = mergeSourceChipStatuses(
-                            existing = _uiState.value.sourceChips,
-                            succeededNames = mergedAddonStreams.map { it.addonName }
+                            existing = it.sourceChips,
+                            succeededNames = computed.availableAddons
                         ),
                         // Preserve an already-resolved stream: the post-collect
                         // "isAllLoaded=true" pass re-runs the selector with
                         // shouldAutoSelect=false once a target is resolved, and
                         // would otherwise clobber the real pick with null before
                         // Compose observes it.
-                        autoPlayStream = selectedAutoPlayStream ?: it.autoPlayStream,
+                        autoPlayStream = computed.selectedAutoPlayStream ?: it.autoPlayStream,
                         error = null,
                         showDirectAutoPlayOverlay = if (directAutoPlayFlowEnabledForSession || it.autoPlayPlaybackInfo != null) {
                             true
@@ -698,7 +781,7 @@ class StreamScreenViewModel @Inject constructor(
                         }
                     )
                 }
-                scheduleStreamBadgePresentation(mergedAddonStreams)
+                scheduleStreamBadgePresentation(computed.mergedAddonStreams)
             }
 
             if (shouldAttemptEmbeddedMetaStreamLookup()) {
@@ -709,6 +792,7 @@ class StreamScreenViewModel @Inject constructor(
                     )
                     applySuccess(listOf(embeddedAddonStreams), isAllLoaded = true)
                     updateSourceChipsForEmbedded(embeddedAddonStreams.addonName)
+                    if (homePlayback != null) _uiState.update { it.copy(sourcesComplete = true) }
                     if (directAutoPlayFlowEnabledForSession && !resolvedAutoPlayTarget) {
                         directAutoPlayFlowEnabledForSession = false
                         updateUiStateIfChanged {
@@ -803,68 +887,38 @@ class StreamScreenViewModel @Inject constructor(
                     when (result) {
                         is NetworkResult.Success -> {
                             lastSuccessData = result.data
-                            applySuccess(result.data, isAllLoaded = false)
+                            val shouldRunFullAutoSelect = !autoSelectTriggered &&
+                                !resolvedAutoPlayTarget &&
+                                !autoPlayHandledForSession &&
+                                timeoutElapsed
+                            // Single applySuccess call (runs off-Main on Dispatchers.Default) instead of
+                            // back-to-back double applySuccess when timeoutElapsed is already true.
+                            applySuccess(result.data, isAllLoaded = shouldRunFullAutoSelect)
                             launchDirectDebridPreparationIfNeeded(result.data)
 
-                            if (autoSelectTriggered || resolvedAutoPlayTarget || autoPlayHandledForSession) {
-                                // Already resolved — nothing more to do.
-                            } else if (timeoutElapsed) {
-                                // Timeout elapsed: run full auto-select (binge
-                                // group preferred, then fallback to mode).
-                                applySuccess(result.data, isAllLoaded = true)
-                                if (resolvedAutoPlayTarget) {
-                                    autoSelectTriggered = true
-                                } else if (directAutoPlayFlowEnabledForSession && !isUnlimitedTimeout) {
-                                    // Bounded/instant timeout: no match found.
-                                    // If there are still torrents with a pending
-                                    // debrid cache check, wait for the next emission
-                                    // (which will carry the CACHED/NOT_CACHED result)
-                                    // instead of showing the picker immediately.
-                                    val hasCheckingTorrents = result.data.any { group ->
-                                        group.streams.any { s ->
-                                            s.isTorrent() && s.debridCacheStatus?.state == com.nuvio.tv.domain.model.StreamDebridCacheState.CHECKING
-                                        }
-                                    }
-                                    if (!hasCheckingTorrents) {
-                                        autoPlayHandledForSession = true
-                                        directAutoPlayFlowEnabledForSession = false
-                                        updateUiStateIfChanged {
-                                            it.copy(
-                                                isDirectAutoPlayFlow = false,
-                                                showDirectAutoPlayOverlay = false,
-                                                directAutoPlayMessage = null
-                                            )
-                                        }
+                            if (resolvedAutoPlayTarget) {
+                                autoSelectTriggered = true
+                            } else if (autoSelectTriggered || autoPlayHandledForSession) {
+                                // Already resolved or handled — nothing more to do.
+                            } else if (shouldRunFullAutoSelect && directAutoPlayFlowEnabledForSession && !isUnlimitedTimeout) {
+                                // Bounded/instant timeout: no match found.
+                                // If there are still torrents with a pending
+                                // debrid cache check, wait for the next emission
+                                // (which will carry the CACHED/NOT_CACHED result)
+                                // instead of showing the picker immediately.
+                                val hasCheckingTorrents = result.data.any { group ->
+                                    group.streams.any { s ->
+                                        s.isTorrent() && s.debridCacheStatus?.state == com.nuvio.tv.domain.model.StreamDebridCacheState.CHECKING
                                     }
                                 }
-                            } else if (directFlowActive && persistedBingeGroup != null) {
-                                // Before timeout: eagerly check binge group only
-                                // (no fallback to FIRST_STREAM/REGEX yet). If a
-                                // match is found we can start playback immediately
-                                // without waiting for the full timeout.
-                                val orderedStreams = StreamAutoPlaySelector.orderAddonStreams(
-                                    result.data, installedAddonOrder, preferredServerNames
-                                )
-                                val allStreams = orderedStreams.flatMap { it.streams }
-                                val earlyMatch = StreamAutoPlaySelector.selectAutoPlayStream(
-                                    streams = allStreams,
-                                    mode = playerSettings.streamAutoPlayMode,
-                                    regexPattern = playerSettings.streamAutoPlayRegex,
-                                    source = playerSettings.streamAutoPlaySource,
-                                    installedAddonNames = installedAddonOrder.toSet(),
-                                    selectedAddons = playerSettings.streamAutoPlaySelectedAddons,
-                                    selectedPlugins = playerSettings.streamAutoPlaySelectedPlugins,
-                                    preferredBingeGroup = persistedBingeGroup,
-                                    preferBingeGroupInSelection = true,
-                                    bingeGroupOnly = true
-                                )
-                                if (earlyMatch != null) {
-                                    resolvedAutoPlayTarget = true
-                                    autoSelectTriggered = true
+                                if (!hasCheckingTorrents) {
+                                    autoPlayHandledForSession = true
+                                    directAutoPlayFlowEnabledForSession = false
                                     updateUiStateIfChanged {
                                         it.copy(
-                                            autoPlayStream = earlyMatch,
-                                            showDirectAutoPlayOverlay = true
+                                            isDirectAutoPlayFlow = false,
+                                            showDirectAutoPlayOverlay = false,
+                                            directAutoPlayMessage = null
                                         )
                                     }
                                 }
@@ -898,6 +952,7 @@ class StreamScreenViewModel @Inject constructor(
                         }
                     }
                 }
+                if (homePlayback != null) _uiState.update { it.copy(sourcesComplete = true, isLoading = false) }
                 // All addons finished — run auto-select if not yet triggered
                 if (!autoSelectTriggered) {
                     autoSelectTriggered = true
@@ -1032,6 +1087,7 @@ class StreamScreenViewModel @Inject constructor(
             // would block resumption on return.
             ensureActive()
             streamLoadCompleted = true
+            if (homePlayback != null) _uiState.update { it.copy(sourcesComplete = true, isLoading = false) }
         }
     }
 
@@ -1061,9 +1117,13 @@ class StreamScreenViewModel @Inject constructor(
 
         val pluginNames = try {
             if (includePlugins && pluginManager.pluginsEnabled.first()) {
-                val groupByRepository = pluginManager.groupStreamsByRepository.first()
-                val scrapers = pluginManager.enabledScrapers.first()
-                    .filter { it.supportsType(contentType) }
+                val (groupByRepository, scrapers) = coroutineScope {
+                    val groupDeferred = async { pluginManager.groupStreamsByRepository.first() }
+                    val scrapersDeferred = async {
+                        pluginManager.enabledScrapers.first().filter { it.supportsType(contentType) }
+                    }
+                    groupDeferred.await() to scrapersDeferred.await()
+                }
                 if (groupByRepository) {
                     val repositoriesById = pluginManager.repositories.first().associateBy { it.id }
                     scrapers
@@ -1216,6 +1276,20 @@ class StreamScreenViewModel @Inject constructor(
         val metaId = contentId ?: videoId.substringBefore(":")
         if (metaId.isBlank() || contentType.isBlank()) return
 
+        // Check in-memory cached meta first to avoid a redundant network lookup.
+        val cachedMeta = metaRepository.getCachedMeta(contentType, metaId)
+        if (cachedMeta != null) {
+            playbackMetaVideos = cachedMeta.videos
+            if (requiresMetadataLookup) {
+                applyMissingMetaToUiState(cachedMeta)
+            }
+            return
+        }
+
+        if (!requiresMetadataLookup) {
+            return
+        }
+
         viewModelScope.launch {
             val result = metaRepository.getMetaFromAllAddons(type = contentType, id = metaId)
                 .first { it !is NetworkResult.Loading }
@@ -1224,39 +1298,42 @@ class StreamScreenViewModel @Inject constructor(
 
             val meta = result.data
             playbackMetaVideos = meta.videos
-            if (!requiresMetadataLookup) return@launch
-            val metaGenres = meta.genres.takeIf { it.isNotEmpty() }
-                ?.joinToString(" • ") { localizedGenreLabel(context, it) }
-            val metaYear = meta.releaseInfo
-                ?.substringBefore("-")
-                ?.takeIf { it.isNotBlank() }
-            val metaRuntime = extractRuntimeMinutes(meta)
+            applyMissingMetaToUiState(meta)
+        }
+    }
 
-            _uiState.update { state ->
-                val posterValue = state.poster ?: meta.poster
-                val backdropValue = state.backdrop ?: meta.backdropUrl
-                val logoValue = state.logo ?: meta.logo
-                val genresValue = state.genres?.takeIf { it.isNotBlank() } ?: metaGenres
-                val yearValue = state.year?.takeIf { it.isNotBlank() } ?: metaYear
-                val runtimeValue = state.runtime ?: metaRuntime
-                if (state.poster == posterValue &&
-                    state.backdrop == backdropValue &&
-                    state.logo == logoValue &&
-                    state.genres == genresValue &&
-                    state.year == yearValue &&
-                    state.runtime == runtimeValue
-                ) {
-                    state
-                } else {
-                    state.copy(
-                        poster = posterValue,
-                        backdrop = backdropValue,
-                        logo = logoValue,
-                        genres = genresValue,
-                        year = yearValue,
-                        runtime = runtimeValue
-                    )
-                }
+    private fun applyMissingMetaToUiState(meta: Meta) {
+        val metaGenres = meta.genres.takeIf { it.isNotEmpty() }
+            ?.joinToString(" • ") { localizedGenreLabel(context, it) }
+        val metaYear = meta.releaseInfo
+            ?.substringBefore("-")
+            ?.takeIf { it.isNotBlank() }
+        val metaRuntime = extractRuntimeMinutes(meta)
+
+        _uiState.update { state ->
+            val posterValue = state.poster ?: meta.poster
+            val backdropValue = state.backdrop ?: meta.backdropUrl
+            val logoValue = state.logo ?: meta.logo
+            val genresValue = state.genres?.takeIf { it.isNotBlank() } ?: metaGenres
+            val yearValue = state.year?.takeIf { it.isNotBlank() } ?: metaYear
+            val runtimeValue = state.runtime ?: metaRuntime
+            if (state.poster == posterValue &&
+                state.backdrop == backdropValue &&
+                state.logo == logoValue &&
+                state.genres == genresValue &&
+                state.year == yearValue &&
+                state.runtime == runtimeValue
+            ) {
+                state
+            } else {
+                state.copy(
+                    poster = posterValue,
+                    backdrop = backdropValue,
+                    logo = logoValue,
+                    genres = genresValue,
+                    year = yearValue,
+                    runtime = runtimeValue
+                )
             }
         }
     }
@@ -1787,9 +1864,7 @@ class StreamScreenViewModel @Inject constructor(
                 playUrl = localUrl
                 isTorrentStreamStarted = true
 
-                val client = okhttp3.OkHttpClient.Builder()
-                    .dns(com.nuvio.tv.core.network.IPv4FirstDns())
-                    .socketFactory(com.nuvio.tv.core.network.NoDelaySocketFactory)
+                val client = okHttpClient.newBuilder()
                     .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
                     .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
                     .build()
@@ -2105,6 +2180,20 @@ class StreamScreenViewModel @Inject constructor(
         }
     }
 
+    private data class Tuple4<A, B, C, D>(
+        val first: A,
+        val second: B,
+        val third: C,
+        val fourth: D
+    )
+
+    private data class ComputedSuccessState(
+        val mergedAddonStreams: List<AddonStreams>,
+        val allStreams: List<Stream>,
+        val availableAddons: List<String>,
+        val selectedAutoPlayStream: Stream?,
+        val fullFiltered: List<Stream>
+    )
 }
 
 private fun Stream.badgeMergeKey(): String {
@@ -2156,6 +2245,7 @@ data class StreamPlaybackInfo(
     val contentLanguage: String? = null,
     val audioDelayMs: Int? = null,
     val audioDelayLanguage: String? = null,
+    val requestedAudio: String? = null,
     val isServerStream: Boolean = false
 )
 

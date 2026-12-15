@@ -470,6 +470,7 @@ internal fun HeroCarouselBackdrop(
         ImageRequest.Builder(context)
             .data(backdropUrl)
             .crossfade(false)
+            .memoryCacheKey("hero_carousel_${backdropUrl}_${requestWidthPx}x${requestHeightPx}_fp$fullPage")
             .size(width = requestWidthPx, height = requestHeightPx)
             .apply {
                 if (fullPage && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -482,9 +483,6 @@ internal fun HeroCarouselBackdrop(
 
     Box(
         modifier = modifier
-            .graphicsLayer {
-                compositingStrategy = CompositingStrategy.Offscreen
-            }
             .drawWithCache {
             val bottomStartFraction = if (fullPage) 0.55f else 0.30f
             val leftEndFraction = if (fullPage) 0.66f else 0.72f

@@ -44,11 +44,13 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URLEncoder
 import java.security.MessageDigest
 import javax.inject.Inject
 
 private const val TAG = "StreamRepositoryImpl"
+private const val ADDON_STREAM_TIMEOUT_MS = 15_000L
 
 class StreamRepositoryImpl @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -262,33 +264,51 @@ class StreamRepositoryImpl @Inject constructor(
                 streamAddons.forEach { addon ->
                     launch {
                         try {
-                            val streamsResult = getStreamsFromAddon(addon, type, videoId)
+                            val streamsResult = withTimeoutOrNull(ADDON_STREAM_TIMEOUT_MS) {
+                                getStreamsFromAddon(addon, type, videoId)
+                            }
                             when (streamsResult) {
+                                null -> {
+                                    Log.w(TAG, "Addon ${addon.displayName} timed out after ${ADDON_STREAM_TIMEOUT_MS}ms")
+                                    attemptedFailures += StreamAttemptFailure(
+                                        addonName = addon.displayName,
+                                        kind = StreamFailureKind.REQUEST_FAILED,
+                                        detail = context.getString(com.nuvio.tv.R.string.stream_error_detail_addon_request_failed)
+                                    )
+                                }
                                 is NetworkResult.Success -> {
                                     if (streamsResult.data.isNotEmpty()) {
                                         val namedStreams = streamsResult.data.map {
                                             it.copy(addonName = addon.displayName, addonLogo = addon.logo)
                                         }
-                                        resultChannel.send(
-                                            AddonStreams(
+                                        sendWithDebridAnnotation(
+                                            result = AddonStreams(
                                                 addonName = addon.displayName,
                                                 addonLogo = addon.logo,
                                                 streams = namedStreams
-                                            )
+                                            ),
+                                            debridSettings = debridSettings,
+                                            resultChannel = resultChannel
                                         )
                                     } else {
                                         // Stream endpoint returned empty - try inline
-                                        // streams from meta response as fallback.
-                                        val inlineStreams = fetchInlineStreamsFromMeta(
-                                            addon, type, videoId
-                                        )
+                                        // streams from meta response as fallback only if addon supports meta.
+                                        val inlineStreams = if (addon.resources.any { it.name == "meta" }) {
+                                            withTimeoutOrNull(ADDON_STREAM_TIMEOUT_MS) {
+                                                fetchInlineStreamsFromMeta(addon, type, videoId)
+                                            }.orEmpty()
+                                        } else {
+                                            emptyList()
+                                        }
                                         if (inlineStreams.isNotEmpty()) {
-                                            resultChannel.send(
-                                                AddonStreams(
+                                            sendWithDebridAnnotation(
+                                                result = AddonStreams(
                                                     addonName = addon.displayName,
                                                     addonLogo = addon.logo,
                                                     streams = inlineStreams
-                                                )
+                                                ),
+                                                debridSettings = debridSettings,
+                                                resultChannel = resultChannel
                                             )
                                         } else {
                                             attemptedFailures += buildMissingStreamFailure(addon)
@@ -366,6 +386,7 @@ class StreamRepositoryImpl @Inject constructor(
                                 episode = pluginEpisode,
                                 priorityBingeGroup = priorityBingeGroup,
                                 preferredPluginOnly = preferredPluginOnly,
+                                debridSettings = debridSettings,
                                 resultChannel = resultChannel
                             )
                         }
@@ -393,13 +414,11 @@ class StreamRepositoryImpl @Inject constructor(
                     }
                 }
 
-                // Emit results as they arrive
+                // Emit results immediately as they arrive without blocking on Debrid cache checks.
                 for (result in resultChannel) {
-                    val checkingResult = localDebridAvailabilityService.markChecking(listOf(result)).firstOrNull() ?: result
-                    val checkedResult = localDebridAvailabilityService.annotateCachedAvailability(listOf(checkingResult)).firstOrNull() ?: checkingResult
-                    mergePresentedResult(accumulatedResults, checkedResult, debridSettings)
+                    mergePresentedResult(accumulatedResults, result, debridSettings)
                     emit(NetworkResult.Success(accumulatedResults.toList()))
-                    Log.d(TAG, "Emitted ${accumulatedResults.size} addon(s), latest: ${checkedResult.addonName} with ${checkedResult.streams.size} streams")
+                    Log.d(TAG, "Emitted ${accumulatedResults.size} addon(s), latest: ${result.addonName} with ${result.streams.size} streams")
                 }
             }
 
@@ -506,6 +525,29 @@ class StreamRepositoryImpl @Inject constructor(
         }
     }
 
+    private suspend fun sendWithDebridAnnotation(
+        result: AddonStreams,
+        debridSettings: DebridSettings,
+        resultChannel: Channel<AddonStreams>
+    ) {
+        val checkingResult = localDebridAvailabilityService
+            .markChecking(listOf(result), debridSettings)
+            .firstOrNull()
+            ?: result
+        if (checkingResult != result) {
+            // Emit immediately with CHECKING state so UI updates and fast addons never stall
+            // behind slow Debrid cache-check HTTP calls.
+            resultChannel.send(checkingResult)
+        }
+        val checkedResult = localDebridAvailabilityService
+            .annotateCachedAvailability(listOf(checkingResult), debridSettings)
+            .firstOrNull()
+            ?: checkingResult
+        if (checkingResult == result || checkedResult != checkingResult) {
+            resultChannel.send(checkedResult)
+        }
+    }
+
     private suspend fun mergePresentedResult(
         accumulatedResults: MutableList<AddonStreams>,
         result: AddonStreams,
@@ -555,6 +597,7 @@ class StreamRepositoryImpl @Inject constructor(
         episode: Int?,
         priorityBingeGroup: String?,
         preferredPluginOnly: Boolean,
+        debridSettings: DebridSettings,
         resultChannel: Channel<AddonStreams>
     ) {
         // Check if plugins are enabled
@@ -574,23 +617,42 @@ class StreamRepositoryImpl @Inject constructor(
             }
 
             // Collect streaming results from each scraper
-            pluginManager.executeScrapersStreaming(
-                tmdbId = pluginId,
-                mediaType = mediaType,
-                season = season,
-                episode = episode,
-                priorityBingeGroup = priorityBingeGroup,
-                preferredPluginOnly = preferredPluginOnly
-            ).collect { (scraper, results) ->
-                if (results.isNotEmpty()) {
-                    val addonName = scraper.pluginAddonName(groupByRepository, repositoriesById)
-                    val addonStreams = AddonStreams(
-                        addonName = addonName,
-                        addonLogo = null,
-                        streams = results.map { result -> result.toPluginStream(scraper, addonName) }
-                    )
-                    resultChannel.send(addonStreams)
-                    Log.d(TAG, "Streamed ${results.size} results from ${scraper.name}")
+            coroutineScope {
+                pluginManager.executeScrapersStreaming(
+                    tmdbId = pluginId,
+                    mediaType = mediaType,
+                    season = season,
+                    episode = episode,
+                    priorityBingeGroup = priorityBingeGroup,
+                    preferredPluginOnly = preferredPluginOnly
+                ).collect { (scraper, results) ->
+                    if (results.isNotEmpty()) {
+                        val addonName = scraper.pluginAddonName(groupByRepository, repositoriesById)
+                        val addonStreams = AddonStreams(
+                            addonName = addonName,
+                            addonLogo = null,
+                            streams = results.map { result -> result.toPluginStream(scraper, addonName) }
+                        )
+                        val checking = localDebridAvailabilityService
+                            .markChecking(listOf(addonStreams), debridSettings)
+                            .firstOrNull()
+                            ?: addonStreams
+                        if (checking == addonStreams) {
+                            // Nothing to check against Debrid: keep arrival order.
+                            sendWithDebridAnnotation(addonStreams, debridSettings, resultChannel)
+                        } else {
+                            // Show the CHECKING state in order; resolve cache status off the collector.
+                            resultChannel.send(checking)
+                            launch {
+                                val checked = localDebridAvailabilityService
+                                    .annotateCachedAvailability(listOf(checking), debridSettings)
+                                    .firstOrNull()
+                                    ?: checking
+                                if (checked != checking) resultChannel.send(checked)
+                            }
+                        }
+                        Log.d(TAG, "Streamed ${results.size} results from ${scraper.name}")
+                    }
                 }
             }
         } catch (e: Exception) {

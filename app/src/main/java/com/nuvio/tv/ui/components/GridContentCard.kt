@@ -70,7 +70,7 @@ fun GridContentCard(
     posterCardStyle: PosterCardStyle = PosterCardDefaults.Style,
     showLabel: Boolean = true,
     showLogo: Boolean = false,
-    imageCrossfade: Boolean = true,
+    imageCrossfade: Boolean = false,
     isWatched: Boolean = false,
     focusRequester: FocusRequester? = null,
     upFocusRequester: FocusRequester? = null,
@@ -267,10 +267,17 @@ fun GridContentCard(
                                     onDrawBehind { drawRect(gradient) }
                                 }
                         )
-                        val logoRequest = remember(item.logo) {
+                        val logoWidthPx = remember(density, requestWidthPx) {
+                            (requestWidthPx * 0.62f).toInt().coerceAtLeast(1)
+                        }
+                        val logoHeightPx = remember(density, requestHeightPx) {
+                            (requestHeightPx * 0.34f).toInt().coerceAtLeast(1)
+                        }
+                        val logoRequest = remember(item.logo, logoWidthPx, logoHeightPx) {
                             ImageRequest.Builder(context)
                                 .data(item.logo)
-                                .crossfade(true)
+                                .memoryCacheKey("${item.logo}_${logoWidthPx}x${logoHeightPx}")
+                                .size(width = logoWidthPx, height = logoHeightPx)
                                 .build()
                         }
                         AsyncImage(
@@ -318,9 +325,6 @@ fun GridContentCard(
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
                             .height(cardHeight * 0.45f)
-                            .graphicsLayer {
-                                compositingStrategy = CompositingStrategy.Offscreen
-                            }
                             .drawWithCache {
                                 val gradient = Brush.verticalGradient(
                                     listOf(Color.Transparent, Color.Black.copy(alpha = 0.75f))
@@ -328,10 +332,14 @@ fun GridContentCard(
                                 onDrawBehind { drawRect(gradient) }
                             }
                     )
-                    val logoRequest = remember(item.logo) {
+                    val logoHeightPx = remember(density, cardHeight) {
+                        with(density) { (cardHeight * 0.35f).roundToPx() }.coerceAtLeast(1)
+                    }
+                    val logoRequest = remember(item.logo, requestWidthPx, logoHeightPx) {
                         ImageRequest.Builder(context)
                             .data(item.logo)
-                            .crossfade(true)
+                            .memoryCacheKey("${item.logo}_${requestWidthPx}x${logoHeightPx}")
+                            .size(width = requestWidthPx, height = logoHeightPx)
                             .build()
                     }
                     AsyncImage(

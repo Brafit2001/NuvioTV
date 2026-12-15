@@ -52,7 +52,11 @@ internal suspend fun PlayerRuntimeController.fetchAddonSubtitlesNow(
 
     // Compute hash lazily for providers that support OpenSubtitles-style matching.
     if (currentVideoHash == null && currentStreamUrl.isNotBlank()) {
-        val result = OpenSubtitlesHasher.compute(currentStreamUrl, currentHeaders)
+        val result = OpenSubtitlesHasher.compute(
+            url = currentStreamUrl,
+            headers = currentHeaders,
+            knownFileSize = currentVideoSize
+        )
         if (result != null) {
             currentVideoHash = result.hash
             if (currentVideoSize == null) currentVideoSize = result.fileSize
@@ -910,6 +914,7 @@ internal fun PlayerRuntimeController.maybeScheduleFirstFrameWatchdog() {
         if (hasRenderedFirstFrame) return@launch
         if (livePlayer.playbackState != Player.STATE_READY) return@launch
 
+        if (movieAudio != null) return@launch
         if (PlayerFirstFrameWatchdogPolicy.evaluate(
                 PlayerFirstFrameWatchdogPolicy.Input(
                     hasRenderedFirstFrame = hasRenderedFirstFrame,

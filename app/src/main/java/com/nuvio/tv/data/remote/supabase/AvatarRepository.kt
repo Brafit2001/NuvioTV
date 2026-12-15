@@ -18,7 +18,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -26,6 +28,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.time.Duration.Companion.days
@@ -68,27 +71,53 @@ class AvatarRepository @Inject constructor(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-    private val storedCatalog = loadStoredCatalog()
-    private var standardMetadata = storedCatalog?.standardItems.orEmpty()
-    private var memberMetadata = storedCatalog?.memberItems.orEmpty()
-    private var standardCatalogLoaded = storedCatalog?.standardLoaded == true
-    private var memberCatalogLoaded = storedCatalog?.memberLoaded == true
-    private var cachedStandardCatalog = if (standardCatalogLoaded) {
-        standardMetadata.map(::toStandardCatalogItem)
-    } else {
-        null
-    }
-    private var cachedMemberCatalog = if (memberCatalogLoaded) {
-        memberMetadata.mapNotNull(::loadCachedMemberAvatar)
-    } else {
-        null
-    }
+    private val hydrationMutex = Mutex()
+    private val downloadSemaphore = Semaphore(3)
+    private val cachedMemberAvatarUriById = ConcurrentHashMap<String, String>()
+    @Volatile private var diskHydrated = false
+    @Volatile private var standardMetadata: List<SupabaseAvatarCatalogItem> = emptyList()
+    @Volatile private var memberMetadata: List<SupabaseMemberAvatarCatalogItem> = emptyList()
+    @Volatile private var standardCatalogLoaded = false
+    @Volatile private var memberCatalogLoaded = false
+    @Volatile private var cachedStandardCatalog: List<AvatarCatalogItem>? = null
+    @Volatile private var cachedMemberCatalog: List<AvatarCatalogItem>? = null
     private var standardRefreshJob: Job? = null
     private var memberRefreshJob: Job? = null
     private var lastStandardRefreshAtMs = 0L
     private var lastMemberRefreshAtMs = 0L
 
+    init {
+        scope.launch {
+            ensureHydratedFromDisk()
+        }
+    }
+
+    private suspend fun ensureHydratedFromDisk() {
+        if (diskHydrated) return
+        withContext(Dispatchers.IO) {
+            hydrationMutex.withLock {
+                if (diskHydrated) return@withLock
+                val stored = loadStoredCatalog()
+                if (stored != null) {
+                    if (!standardCatalogLoaded && stored.standardLoaded) {
+                        standardMetadata = stored.standardItems
+                        standardCatalogLoaded = true
+                        cachedStandardCatalog = stored.standardItems.map(::toStandardCatalogItem)
+                    }
+                    if (!memberCatalogLoaded && stored.memberLoaded) {
+                        memberMetadata = stored.memberItems
+                        memberCatalogLoaded = true
+                        cachedMemberCatalog = stored.memberItems.map(::loadCachedMemberAvatar)
+                    }
+                }
+                scanCachedMemberAvatarFiles()
+                diskHydrated = true
+            }
+        }
+    }
+
     suspend fun getAvatarCatalog(hasMemberAccess: Boolean = false): List<AvatarCatalogItem> {
+        ensureHydratedFromDisk()
         val hadStandardCache = cachedStandardCatalog != null
         val standardCatalog = getStandardAvatarCatalog()
         if (hadStandardCache) refreshStandardCatalogInBackground()
@@ -135,10 +164,9 @@ class AvatarRepository @Inject constructor(
         memberCatalogLoaded = true
         lastMemberRefreshAtMs = SystemClock.elapsedRealtime()
         saveStoredCatalog()
-        val downloadSemaphore = Semaphore(6)
         val catalog = coroutineScope {
             remote.map { item ->
-                async {
+                async(Dispatchers.IO) {
                     downloadSemaphore.withPermit {
                         try {
                             toMemberCatalogItem(item, cacheMemberAvatar(item))
@@ -157,6 +185,7 @@ class AvatarRepository @Inject constructor(
     }
 
     suspend fun shareableImageUrl(profile: UserProfile): String? {
+        ensureHydratedFromDisk()
         val storageUrl = "${serverConfiguration.backendUrl.trimEnd('/')}/storage/v1/object/"
         profile.avatarUrl?.takeIf { it.isNotBlank() }?.let { url ->
             return url.takeIf { it.startsWith(storageUrl) }
@@ -180,7 +209,7 @@ class AvatarRepository @Inject constructor(
 
     fun getAvatarImageUrl(avatarId: String, catalog: List<AvatarCatalogItem>): String? {
         return catalog.find { it.id == avatarId }?.imageUrl
-            ?: latestCachedMemberAvatar(avatarId)?.toFileUriString()
+            ?: cachedMemberAvatarUriById[avatarId]
             ?: memberMetadata.firstOrNull { it.id == avatarId }?.let { toMemberCatalogFallbackItem(it).imageUrl }
     }
 
@@ -197,6 +226,8 @@ class AvatarRepository @Inject constructor(
         memberCatalogLoaded = false
         lastStandardRefreshAtMs = 0L
         lastMemberRefreshAtMs = 0L
+        cachedMemberAvatarUriById.clear()
+        diskHydrated = true
     }
 
     private fun refreshStandardCatalogInBackground() {
@@ -235,7 +266,7 @@ class AvatarRepository @Inject constructor(
         }.getOrNull()
     }
 
-    private fun saveStoredCatalog() {
+    private suspend fun saveStoredCatalog() = withContext(Dispatchers.IO) {
         memberCatalogStorage.saveAvatarCatalogPayload(
             json.encodeToString(
                 StoredAvatarCatalogPayload(
@@ -261,6 +292,7 @@ class AvatarRepository @Inject constructor(
     private fun loadCachedMemberAvatar(item: SupabaseMemberAvatarCatalogItem): AvatarCatalogItem {
         val imageFile = memberAvatarFile(item).takeIf { it.isFile && it.length() > 0L }
         return if (imageFile != null) {
+            cachedMemberAvatarUriById[item.id] = imageFile.toFileUriString()
             toMemberCatalogItem(item, imageFile)
         } else {
             toMemberCatalogFallbackItem(item)
@@ -297,7 +329,10 @@ class AvatarRepository @Inject constructor(
 
     private suspend fun cacheMemberAvatar(item: SupabaseMemberAvatarCatalogItem): File = withContext(Dispatchers.IO) {
         val imageFile = memberAvatarFile(item)
-        if (imageFile.isFile && imageFile.length() > 0L) return@withContext imageFile
+        if (imageFile.isFile && imageFile.length() > 0L) {
+            cachedMemberAvatarUriById[item.id] = imageFile.toFileUriString()
+            return@withContext imageFile
+        }
 
         val sanitizedPath = item.storagePath.trim().trimStart('/')
         val directory = imageFile.parentFile ?: return@withContext imageFile
@@ -309,6 +344,7 @@ class AvatarRepository @Inject constructor(
             temporaryFile.copyTo(imageFile, overwrite = true)
             temporaryFile.delete()
         }
+        cachedMemberAvatarUriById[item.id] = imageFile.toFileUriString()
         imageFile
     }
 
@@ -319,13 +355,24 @@ class AvatarRepository @Inject constructor(
         return context.cacheDir.resolve("member_profile_avatars/${item.id}-v${item.assetVersion}.$extension")
     }
 
-    private fun latestCachedMemberAvatar(avatarId: String): File? {
-        val prefix = "$avatarId-v"
-        return context.cacheDir.resolve("member_profile_avatars").listFiles()
-            ?.filter { file -> file.isFile && file.length() > 0L && file.name.startsWith(prefix) }
-            ?.maxByOrNull { file ->
-                file.name.removePrefix(prefix).substringBefore('.').toIntOrNull() ?: Int.MIN_VALUE
+    private fun scanCachedMemberAvatarFiles() {
+        val files = context.cacheDir.resolve("member_profile_avatars").listFiles() ?: return
+        val latestVersionById = HashMap<String, Pair<Int, File>>()
+        for (file in files) {
+            if (!file.isFile || file.length() <= 0L) continue
+            val name = file.name
+            val vIdx = name.lastIndexOf("-v")
+            if (vIdx <= 0) continue
+            val avatarId = name.substring(0, vIdx)
+            val version = name.substring(vIdx + 2).substringBefore('.').toIntOrNull() ?: continue
+            val existing = latestVersionById[avatarId]
+            if (existing == null || version > existing.first) {
+                latestVersionById[avatarId] = version to file
             }
+        }
+        latestVersionById.forEach { (avatarId, pair) ->
+            cachedMemberAvatarUriById[avatarId] = pair.second.toFileUriString()
+        }
     }
 
     private fun File.toFileUriString(): String {

@@ -192,7 +192,7 @@ class TrailerPlayerPool @Inject constructor(
             .setBufferDurationsMs(
                 /* minBufferMs = */ 30_000,
                 /* maxBufferMs = */ 120_000,
-                /* bufferForPlaybackMs = */ 5_000,
+                /* bufferForPlaybackMs = */ 1_500,
                 /* bufferForPlaybackAfterRebufferMs = */ 10_000
             )
             .setTargetBufferBytes(targetBufferMb * 1024 * 1024)

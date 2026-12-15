@@ -6,7 +6,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -18,13 +17,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size as DrawSize
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
@@ -72,7 +69,7 @@ internal fun ClassicFocusGradientBackdrop(
     var activeSlot by remember { mutableIntStateOf(0) }
     // crossfadeProgress: 0 = slot 0 fully visible, 1 = slot 1 fully visible
     var crossfadeTarget by remember { mutableFloatStateOf(0f) }
-    val crossfadeProgress by animateFloatAsState(
+    val crossfadeProgressState = animateFloatAsState(
         targetValue = crossfadeTarget,
         animationSpec = tween(durationMillis = overlayDuration),
         label = "classicFocusGradientCrossfade"
@@ -122,46 +119,54 @@ internal fun ClassicFocusGradientBackdrop(
 
     val color0 = slotColors.first
     val color1 = slotColors.second
-    val alpha0 = 1f - crossfadeProgress
-    val alpha1 = crossfadeProgress
 
-    // Skip compositing entirely when both layers are invisible.
-    if ((color0 == Color.Transparent || alpha0 < 0.005f) &&
-        (color1 == Color.Transparent || alpha1 < 0.005f)
-    ) return
+    // Skip drawing entirely when both slots are transparent.
+    if (color0 == Color.Transparent && color1 == Color.Transparent) return
 
-    Box(modifier = modifier.fillMaxSize()) {
-        if (color0 != Color.Transparent && alpha0 >= 0.005f) {
-            Canvas(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        alpha = alpha0
-                        compositingStrategy = CompositingStrategy.Offscreen
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .drawWithCache {
+                val firstVisibleX = size.width * 0.29f
+                val rectTopLeft = Offset(firstVisibleX, 0f)
+                val rectSize = DrawSize(size.width - firstVisibleX, size.height)
+                val startOffset = Offset(size.width * 0.12f, 0f)
+                val endOffset = Offset(size.width, size.height * 0.82f)
+                val brush0 = createFocusGradientBrush(color0, startOffset, endOffset)
+                val brush1 = createFocusGradientBrush(color1, startOffset, endOffset)
+
+                onDrawBehind {
+                    val progress = crossfadeProgressState.value
+                    val alpha0 = 1f - progress
+                    val alpha1 = progress
+                    if (brush0 != null && alpha0 >= 0.005f) {
+                        drawRect(
+                            brush = brush0,
+                            topLeft = rectTopLeft,
+                            size = rectSize,
+                            alpha = alpha0
+                        )
                     }
-            ) {
-                drawFocusGradient(color0)
-            }
-        }
-        if (color1 != Color.Transparent && alpha1 >= 0.005f) {
-            Canvas(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        alpha = alpha1
-                        compositingStrategy = CompositingStrategy.Offscreen
+                    if (brush1 != null && alpha1 >= 0.005f) {
+                        drawRect(
+                            brush = brush1,
+                            topLeft = rectTopLeft,
+                            size = rectSize,
+                            alpha = alpha1
+                        )
                     }
-            ) {
-                drawFocusGradient(color1)
+                }
             }
-        }
-    }
+    )
 }
 
-private fun DrawScope.drawFocusGradient(color: Color) {
-    if (color == Color.Transparent) return
-    val firstVisibleX = size.width * 0.29f
-    val brush = Brush.linearGradient(
+private fun createFocusGradientBrush(
+    color: Color,
+    start: Offset,
+    end: Offset
+): Brush? {
+    if (color == Color.Transparent) return null
+    return Brush.linearGradient(
         colorStops = arrayOf(
             0f to Color.Transparent,
             0.42f to Color.Transparent,
@@ -169,13 +174,8 @@ private fun DrawScope.drawFocusGradient(color: Color) {
             0.84f to color.copy(alpha = 0.30f),
             1f to color.copy(alpha = 0.44f)
         ),
-        start = Offset(size.width * 0.12f, 0f),
-        end = Offset(size.width, size.height * 0.82f)
-    )
-    drawRect(
-        brush = brush,
-        topLeft = Offset(firstVisibleX, 0f),
-        size = DrawSize(size.width - firstVisibleX, size.height)
+        start = start,
+        end = end
     )
 }
 

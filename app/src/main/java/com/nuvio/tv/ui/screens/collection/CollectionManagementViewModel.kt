@@ -18,6 +18,9 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.CacheControl
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import javax.inject.Inject
 
 enum class ImportMode { PASTE, FILE, URL }
@@ -41,6 +44,7 @@ data class CollectionManagementUiState(
 class CollectionManagementViewModel @Inject constructor(
     private val collectionsDataStore: CollectionsDataStore,
     private val collectionSyncService: CollectionSyncService,
+    private val okHttpClient: OkHttpClient,
     @ApplicationContext private val context: Context
 ) : ViewModel() {
 
@@ -190,14 +194,13 @@ class CollectionManagementViewModel @Inject constructor(
         _uiState.update { it.copy(isLoadingImport = true, importError = null) }
         viewModelScope.launch {
             try {
-                val client = okhttp3.OkHttpClient.Builder()
-                    .dns(com.nuvio.tv.core.network.IPv4FirstDns())
-                    .socketFactory(com.nuvio.tv.core.network.NoDelaySocketFactory)
+                val request = Request.Builder()
+                    .url(url)
+                    .cacheControl(CacheControl.FORCE_NETWORK)
                     .build()
-                val request = okhttp3.Request.Builder().url(url).build()
                 // Read the body on IO too: execute() only returns the headers.
                 val (code, body) = withContext(Dispatchers.IO) {
-                    client.newCall(request).execute().use { response ->
+                    okHttpClient.newCall(request).execute().use { response ->
                         response.code to if (response.isSuccessful) response.body?.string().orEmpty() else null
                     }
                 }

@@ -12,7 +12,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
+import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
@@ -25,11 +28,7 @@ import com.nuvio.tv.R
 @Composable
 fun TorrentOverlay(
     visible: Boolean,
-    downloadSpeed: Long,
-    uploadSpeed: Long,
-    peers: Int,
-    seeds: Int,
-    totalProgress: Float,
+    torrentStatsFlow: StateFlow<TorrentStatsUiState>,
     modifier: Modifier = Modifier
 ) {
     AnimatedVisibility(
@@ -38,6 +37,7 @@ fun TorrentOverlay(
         exit = fadeOut(),
         modifier = modifier
     ) {
+        val stats by torrentStatsFlow.collectAsState()
         Column(
             modifier = Modifier
                 .background(
@@ -58,18 +58,18 @@ fun TorrentOverlay(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "↓ ${formatSpeed(downloadSpeed)}",
+                    text = "↓ ${formatSpeed(stats.downloadSpeed)}",
                     color = Color.White,
                     fontSize = 11.sp
                 )
                 Text(
-                    text = "↑ ${formatSpeed(uploadSpeed)}",
+                    text = "↑ ${formatSpeed(stats.uploadSpeed)}",
                     color = Color.White.copy(alpha = 0.7f),
                     fontSize = 11.sp
                 )
             }
             Text(
-                text = stringResource(R.string.player_torrent_stats, peers, seeds, (totalProgress * 100).toInt()),
+                text = stringResource(R.string.player_torrent_stats, stats.peers, stats.seeds, (stats.totalProgress * 100).toInt()),
                 color = Color.White.copy(alpha = 0.6f),
                 fontSize = 10.sp
             )

@@ -78,7 +78,7 @@ internal fun ModernSidebarBlurPanel(
     keepSidebarFocusDuringCollapse: Boolean,
     sidebarLabelAlpha: Float,
     sidebarIconScale: Float,
-    sidebarExpandProgress: Float,
+    sidebarExpandProgressProvider: () -> Float,
     isSidebarExpanded: Boolean,
     sidebarCollapsePending: Boolean,
     blurEnabled: Boolean,
@@ -93,16 +93,13 @@ internal fun ModernSidebarBlurPanel(
     showProfileSelector: Boolean,
     onSwitchProfile: () -> Unit
 ) {
-    val delayedBlurProgress =
-        ((sidebarExpandProgress - 0.34f) / 0.66f).coerceIn(0f, 1f)
     val showPanelBlur = blurEnabled &&
         isSidebarExpanded &&
-        !sidebarCollapsePending &&
-        delayedBlurProgress > 0f
+        !sidebarCollapsePending
     val expandedPanelBlurModifier = if (showPanelBlur) {
         Modifier.hazeEffect(state = sidebarHazeState) {
-            blurRadius = NuvioTheme.effects.blurPanel * delayedBlurProgress
-            noiseFactor = 0.04f * delayedBlurProgress
+            blurRadius = NuvioTheme.effects.blurPanel
+            noiseFactor = 0.04f
             inputScale = HazeInputScale.Fixed(0.66f)
         }
     } else {
@@ -133,7 +130,7 @@ internal fun ModernSidebarBlurPanel(
         modifier = Modifier
             .fillMaxHeight()
             .graphicsLayer {
-                val p = sidebarExpandProgress
+                val p = sidebarExpandProgressProvider()
                 alpha = p
                 val s = 0.97f + (0.03f * p)
                 scaleX = s

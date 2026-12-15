@@ -218,7 +218,9 @@ private fun PlaybackNavHost(
                         returnToDetailOnBack = item.progress.contentType.equals("series", ignoreCase = true),
                         returnToHomeOnBack = true,
                         startFromBeginning = startFromBeginning,
-                        contentLanguage = item.contentLanguage
+                        contentLanguage = item.contentLanguage,
+                        homePlayback = if (!manualSelection && !startFromBeginning &&
+                            item.progress.isInProgress() && !item.shufflePlayback) "resume" else null
                     )
                     is ContinueWatchingItem.NextUp -> Screen.Stream.createRoute(
                         videoId = item.info.videoId,
@@ -255,6 +257,22 @@ private fun PlaybackNavHost(
                             heroBackdropUrl = heroBackdrop
                         )
                     )
+                },
+                onMovieClick = { movie, addon ->
+                    val backdrop = HeroBackdropState.consumeAndClear() ?: movie.background ?: movie.landscapePoster
+                    if (playbackAvailability.canStream(movie.apiType, movie.id)) {
+                        navController.navigate(
+                            Screen.Stream.createRoute(
+                                videoId = movie.id, contentType = movie.apiType, title = movie.name,
+                                poster = movie.poster, backdrop = backdrop, logo = movie.logo,
+                                contentId = movie.id, contentName = movie.name, contentLanguage = movie.language,
+                                year = movie.releaseInfo, returnToHomeOnBack = true,
+                                homePlayback = "pick", homeAddon = addon
+                            )
+                        )
+                    } else {
+                        navController.navigate(Screen.Detail.createRoute(movie.id, movie.apiType, addon, heroBackdropUrl = backdrop))
+                    }
                 },
                 onContinueWatchingClick = onContinueWatchingClick@{ item ->
                     if (!playbackAvailability.canStream(item)) {
@@ -468,6 +486,8 @@ private fun PlaybackNavHost(
         composable(
             route = Screen.Stream.route,
             arguments = listOf(
+                navArgument("homePlayback") { type = NavType.StringType; nullable = true; defaultValue = null },
+                navArgument("homeAddon") { type = NavType.StringType; nullable = true; defaultValue = null },
                 navArgument("videoId") { type = NavType.StringType },
                 navArgument("contentType") { type = NavType.StringType },
                 navArgument("title") {
@@ -576,6 +596,16 @@ private fun PlaybackNavHost(
                 ?.getString("startFromBeginning")
                 ?.toBooleanStrictOrNull() == true
             StreamScreen(
+                onMovieDetails = {
+                    navController.navigate(
+                        Screen.Detail.createRoute(
+                            itemId = streamArgs?.getString("contentId").orEmpty(),
+                            itemType = streamArgs?.getString("contentType").orEmpty(),
+                            addonBaseUrl = streamArgs?.getString("homeAddon"),
+                            heroBackdropUrl = streamArgs?.getString("backdrop")
+                        )
+                    ) { popUpTo(Screen.Stream.route) { inclusive = true } }
+                },
                 startFromBeginning = startFromBeginning,
                 restoreSourceSelection = restoreSourceSelection,
                 onSourceSelectionRestoreHandled = {
@@ -650,7 +680,8 @@ private fun PlaybackNavHost(
                                 contentLanguage = playbackInfo.contentLanguage,
                                 profileId = playbackInfo.profileId,
                                 audioDelayMs = playbackInfo.audioDelayMs,
-                                audioDelayLanguage = playbackInfo.audioDelayLanguage
+                                audioDelayLanguage = playbackInfo.audioDelayLanguage,
+                                requestedAudio = playbackInfo.requestedAudio
                             )
                         )
                     }
@@ -693,7 +724,8 @@ private fun PlaybackNavHost(
                                 contentLanguage = playbackInfo.contentLanguage,
                                 profileId = playbackInfo.profileId,
                                 audioDelayMs = playbackInfo.audioDelayMs,
-                                audioDelayLanguage = playbackInfo.audioDelayLanguage
+                                audioDelayLanguage = playbackInfo.audioDelayLanguage,
+                                requestedAudio = playbackInfo.requestedAudio
                             )
                         ) {
                             popUpTo(Screen.Stream.route) { inclusive = true }
@@ -856,6 +888,7 @@ private fun PlaybackNavHost(
                     nullable = true
                     defaultValue = null
                 },
+                navArgument("requestedAudio") { type = NavType.StringType; nullable = true; defaultValue = null },
                 navArgument("audioDelayLanguage") {
                     type = NavType.StringType
                     nullable = true

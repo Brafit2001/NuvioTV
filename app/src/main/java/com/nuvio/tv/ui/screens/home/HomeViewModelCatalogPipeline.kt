@@ -950,34 +950,48 @@ internal fun HomeViewModel.schedulePosterStatusReconcilePipeline(rows: List<Cata
     }
     posterStatusReconcileJob = viewModelScope.launch {
         delay(500)
-        reconcilePosterStatusObserversPipeline(rows)
+        val (allMovieItemsByKey, allSeriesItemsByKey) = withContext(Dispatchers.Default) {
+            extractPosterStatusItemKeys(rows)
+        }
+        applyPosterStatusObserversPipeline(allMovieItemsByKey, allSeriesItemsByKey)
     }
 }
 
-internal fun HomeViewModel.reconcilePosterStatusObserversPipeline(rows: List<CatalogRow>) {
+private fun extractPosterStatusItemKeys(
+    rows: List<CatalogRow>
+): Pair<Map<String, String>, Map<String, String>> {
+    if (rows.isEmpty()) return emptyMap<String, String>() to emptyMap()
     val allMovieItemsByKey = linkedMapOf<String, String>()
-    rows.asSequence()
-        .flatMap { row -> row.items.asSequence() }
-        .filter { it.apiType.equals("movie", ignoreCase = true) }
-        .forEach { item ->
-            val key = homeItemStatusKey(item.id, item.apiType)
-            if (key !in allMovieItemsByKey) {
-                allMovieItemsByKey[key] = item.id
-            }
-        }
-    val desiredMovieKeys = allMovieItemsByKey.keys
-
     val allSeriesItemsByKey = linkedMapOf<String, String>()
-    rows.asSequence()
-        .flatMap { row -> row.items.asSequence() }
-        .filter { it.apiType.equals("series", ignoreCase = true) || it.apiType.equals("tv", ignoreCase = true) }
-        .forEach { item ->
-            val key = homeItemStatusKey(item.id, item.apiType)
-            if (key !in allSeriesItemsByKey) {
-                allSeriesItemsByKey[key] = item.id
+    for (row in rows) {
+        for (item in row.items) {
+            val apiType = item.apiType
+            if (apiType.equals("movie", ignoreCase = true)) {
+                val key = homeItemStatusKey(item.id, apiType)
+                if (key !in allMovieItemsByKey) {
+                    allMovieItemsByKey[key] = item.id
+                }
+            } else if (apiType.equals("series", ignoreCase = true) || apiType.equals("tv", ignoreCase = true)) {
+                val key = homeItemStatusKey(item.id, apiType)
+                if (key !in allSeriesItemsByKey) {
+                    allSeriesItemsByKey[key] = item.id
+                }
             }
         }
+    }
+    return allMovieItemsByKey to allSeriesItemsByKey
+}
 
+internal fun HomeViewModel.reconcilePosterStatusObserversPipeline(rows: List<CatalogRow>) {
+    val (allMovieItemsByKey, allSeriesItemsByKey) = extractPosterStatusItemKeys(rows)
+    applyPosterStatusObserversPipeline(allMovieItemsByKey, allSeriesItemsByKey)
+}
+
+private fun HomeViewModel.applyPosterStatusObserversPipeline(
+    allMovieItemsByKey: Map<String, String>,
+    allSeriesItemsByKey: Map<String, String>
+) {
+    val desiredMovieKeys = allMovieItemsByKey.keys
 
     if (desiredMovieKeys != lastMovieWatchedItemKeys) {
         lastMovieWatchedItemKeys = desiredMovieKeys
@@ -986,15 +1000,15 @@ internal fun HomeViewModel.reconcilePosterStatusObserversPipeline(rows: List<Cat
         movieWatchedBatchJob?.cancel()
 
         if (desiredMovieKeys.isNotEmpty()) {
-            movieWatchedBatchJob = viewModelScope.launch {
+            movieWatchedBatchJob = viewModelScope.launch(Dispatchers.Default) {
                 watchProgressRepository.observeWatchedMovieIds()
                     .collectLatest { watchedIds ->
-                        _uiState.update { state ->
-                            val movieStatus = buildMap {
-                                allMovieItemsByKey.forEach { (statusKey, contentId) ->
-                                    put(statusKey, contentId in watchedIds)
-                                }
+                        val movieStatus = buildMap(allMovieItemsByKey.size) {
+                            allMovieItemsByKey.forEach { (statusKey, contentId) ->
+                                put(statusKey, contentId in watchedIds)
                             }
+                        }
+                        _uiState.update { state ->
                             // Merge with existing status to preserve series entries.
                             val merged = state.movieWatchedStatus
                                 .filterKeys { it !in desiredMovieKeys } + movieStatus
@@ -1013,7 +1027,7 @@ internal fun HomeViewModel.reconcilePosterStatusObserversPipeline(rows: List<Cat
     // This piggybacks on the meta lookups CW already performs — no extra network calls.
     if (allSeriesItemsByKey.isNotEmpty()) {
         seriesWatchedObserverJob?.cancel()
-        seriesWatchedObserverJob = viewModelScope.launch {
+        seriesWatchedObserverJob = viewModelScope.launch(Dispatchers.Default) {
             combine(
                 fullyWatchedSeriesIds.fullyWatchedSeriesIds,
                 watchProgressRepository.watchedItems
@@ -1031,7 +1045,7 @@ internal fun HomeViewModel.reconcilePosterStatusObserversPipeline(rows: List<Cat
                         seriesContentIds = allSeriesItemsByKey.values
                     )
                 }
-                val seriesStatus = buildMap {
+                val seriesStatus = buildMap(allSeriesItemsByKey.size) {
                     allSeriesItemsByKey.forEach { (statusKey, contentId) ->
                         put(statusKey, contentId in effectiveFullyWatched)
                     }

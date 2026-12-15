@@ -7,19 +7,23 @@ import com.nuvio.tv.domain.model.EpisodeShuffle
 import com.nuvio.tv.domain.model.ShuffleSurface
 import com.nuvio.tv.domain.model.Video
 import com.nuvio.tv.domain.model.WatchProgress
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 internal data class HomeShuffleRefresh(val visit: Long = System.nanoTime(), val metadata: Int = 0)
 
 internal fun HomeViewModel.createShuffleHomeState(): StateFlow<HomeUiState> {
-    val finished = finishedShuffleSeeds().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
-    viewModelScope.launch {
+    val finished = finishedShuffleSeeds()
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    viewModelScope.launch(Dispatchers.Default) {
         finished.collectLatest { seeds -> seeds.forEach { resolveCwMeta(it) } }
     }
     return combine(
@@ -43,7 +47,9 @@ internal fun HomeViewModel.createShuffleHomeState(): StateFlow<HomeUiState> {
                     season = video.season, episode = video.episode, overview = video.overview, available = video.available)
             }
         }
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, HomeUiState())
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, HomeUiState())
 }
 
 private fun HomeViewModel.finishedShuffleSeeds() = combine(

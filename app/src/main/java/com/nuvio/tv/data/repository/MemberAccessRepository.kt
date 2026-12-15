@@ -114,12 +114,6 @@ class MemberAccessRepository @Inject constructor(
                 refreshGeneration.update { it + 1L }
             }
         }
-        scope.launch {
-            while (true) {
-                delay(MemberAccessStaleAfterMs)
-                refreshIfStale()
-            }
-        }
     }
 
     fun refresh() {

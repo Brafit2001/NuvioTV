@@ -17,11 +17,17 @@ import com.nuvio.tv.domain.model.LibrarySyncKey
 import com.nuvio.tv.domain.model.LibrarySyncReducer
 import com.nuvio.tv.domain.model.LibrarySyncState
 import com.nuvio.tv.domain.model.SavedLibraryItem
+import com.nuvio.tv.domain.model.librarySyncIdentity
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -45,18 +51,42 @@ class LibraryPreferences @Inject constructor(
     private fun store(profileId: Int = profileManager.activeProfileId.value) =
         factory.get(profileId, FEATURE)
 
+    private val decodeCaches = ConcurrentHashMap<Int, AtomicReference<Map<String, SavedLibraryItem?>>>()
+
+    private fun decodeLibraryItems(profileId: Int, raw: Set<String>): List<SavedLibraryItem> {
+        val cache = decodeCaches.getOrPut(profileId) { AtomicReference(emptyMap()) }
+        val previous = cache.get()
+        val decoded = HashMap<String, SavedLibraryItem?>(raw.size * 2)
+        val deduped = linkedMapOf<String, SavedLibraryItem>()
+        raw.forEach { json ->
+            val item = if (previous.containsKey(json)) {
+                previous[json]
+            } else {
+                runCatching { gson.fromJson(json, SavedLibraryItem::class.java) }.getOrNull()
+            }
+            decoded[json] = item
+            if (item != null && item.id.isNotBlank() && item.type.isNotBlank()) {
+                deduped[librarySyncIdentity(item.id, item.type)] = item
+            }
+        }
+        cache.set(decoded)
+        return deduped.values.toList()
+    }
+
     val sortOption: Flow<String?> = profileManager.activeProfileId.flatMapLatest { profileId ->
         factory.get(profileId, FEATURE).data.map { preferences ->
             preferences[sortOptionKey]
         }
-    }
+    }.distinctUntilChanged()
 
     val libraryItems: Flow<List<SavedLibraryItem>> =
         profileManager.activeProfileId.flatMapLatest { profileId ->
-            factory.get(profileId, FEATURE).data.map { preferences ->
-                preferences.toLibrarySyncState().items
-            }
-        }
+            factory.get(profileId, FEATURE).data
+                .map { preferences -> preferences[libraryItemsKey].orEmpty() }
+                .distinctUntilChanged()
+                .map { raw -> decodeLibraryItems(profileId, raw) }
+                .flowOn(Dispatchers.Default)
+        }.distinctUntilChanged()
 
     suspend fun setSortOption(key: String) {
         store().edit { preferences ->
@@ -68,7 +98,7 @@ class LibraryPreferences @Inject constructor(
         factory.get(profileId, FEATURE).data.map { preferences ->
             preferences[lastSelectedListKey]
         }
-    }
+    }.distinctUntilChanged()
 
     suspend fun setLastSelectedList(key: String) {
         store().edit { preferences ->
@@ -80,7 +110,7 @@ class LibraryPreferences @Inject constructor(
         factory.get(profileId, FEATURE).data.map { preferences ->
             preferences[lastSelectedTypeKey]
         }
-    }
+    }.distinctUntilChanged()
 
     suspend fun setLastSelectedType(key: String) {
         store().edit { preferences ->
@@ -93,7 +123,7 @@ class LibraryPreferences @Inject constructor(
             items.any { item ->
                 item.id == itemId && item.type.equals(itemType, ignoreCase = true)
             }
-        }
+        }.distinctUntilChanged()
     }
 
     suspend fun containsItem(
@@ -147,16 +177,32 @@ class LibraryPreferences @Inject constructor(
         logo: String,
         profileId: Int = profileManager.activeProfileId.value
     ) {
+        updateLogos(mapOf((id to type) to logo), profileId = profileId)
+    }
+
+    suspend fun updateLogos(
+        updates: Map<Pair<String, String>, String>,
+        profileId: Int = profileManager.activeProfileId.value
+    ) {
+        if (updates.isEmpty()) return
+        val normalizedUpdates = updates.entries.associate { (key, logo) ->
+            (key.first to key.second.lowercase()) to logo
+        }
         store(profileId).edit { preferences ->
             val state = preferences.toLibrarySyncState()
+            var changed = false
             val updatedItems = state.items.map { item ->
-                if (item.id == id && item.type.equals(type, ignoreCase = true)) {
+                val logo = normalizedUpdates[item.id to item.type.lowercase()]
+                if (logo != null && item.logo != logo) {
+                    changed = true
                     item.copy(logo = logo)
                 } else {
                     item
                 }
             }
-            preferences.writeLibrarySyncState(state.copy(items = updatedItems))
+            if (changed) {
+                preferences.writeLibrarySyncState(state.copy(items = updatedItems))
+            }
         }
     }
 

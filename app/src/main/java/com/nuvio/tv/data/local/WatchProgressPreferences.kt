@@ -65,6 +65,7 @@ class WatchProgressPreferences @Inject constructor(
         factory.get(profileId, WATCH_PROGRESS_ARCHIVE_FEATURE)
 
     private val gson = Gson()
+    private val progressMapFallbackType = object : TypeToken<Map<String, WatchProgress>>() {}.type
     private val lastSuccessfulPushMsKey = longPreferencesKey("last_successful_push_ms")
     private val deltaCursorKey = longPreferencesKey("watch_progress_delta_cursor")
     private val deltaInitializedKey = booleanPreferencesKey("watch_progress_delta_initialized")
@@ -222,7 +223,7 @@ class WatchProgressPreferences @Inject constructor(
      */
     val continueWatching: Flow<List<WatchProgress>> = allProgress.map { list ->
         list.filter { it.isInProgress() }
-    }
+    }.distinctUntilChanged()
 
     /**
      * Get watch progress for a specific content item
@@ -234,7 +235,7 @@ class WatchProgressPreferences @Inject constructor(
             map[contentId] ?: map.values
                 .filter { it.contentId == contentId }
                 .maxByOrNull { it.lastWatched }
-        }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
     }
 
     /**
@@ -244,7 +245,7 @@ class WatchProgressPreferences @Inject constructor(
         return progressSnapshots(profileId).map { snapshot ->
             val key = "${contentId}_s${season}e${episode}"
             snapshot.recent[key] ?: snapshot.archive[key]
-        }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
     }
 
     /**
@@ -256,7 +257,7 @@ class WatchProgressPreferences @Inject constructor(
             map.values
                 .filter { it.contentId == contentId && it.season != null && it.episode != null }
                 .associateBy { (it.season!! to it.episode!!) }
-        }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
     }
 
     /**
@@ -272,9 +273,12 @@ class WatchProgressPreferences @Inject constructor(
             val key = createKey(progress)
             if (key in recent) {
                 recentStore(profileId).edit { preferences ->
-                    val map = parseProgressMap(preferences[watchProgressEntriesKey] ?: "{}").toMutableMap()
+                    val rawJson = preferences[watchProgressEntriesKey] ?: "{}"
+                    val map = parseBucket(profileId, rawJson, true).toMutableMap()
                     upsertProgressEntries(map, listOf(progress))
-                    preferences[watchProgressEntriesKey] = gson.toJson(map)
+                    val updatedJson = gson.toJson(map)
+                    preferences[watchProgressEntriesKey] = updatedJson
+                    recentMapCache = ProgressMapCache(profileId, updatedJson, map.toMap())
                 }
             } else {
                 val archive = readBucket(archiveStore(profileId), profileId, false)
@@ -819,8 +823,7 @@ class WatchProgressPreferences @Inject constructor(
             Log.e(TAG, "Failed to parse progress data", e)
             // Backward compatibility with previously stored direct WatchProgress payloads.
             runCatching {
-                val fallbackType = object : TypeToken<Map<String, WatchProgress>>() {}.type
-                gson.fromJson<Map<String, WatchProgress>>(json, fallbackType) ?: emptyMap()
+                gson.fromJson<Map<String, WatchProgress>>(json, progressMapFallbackType) ?: emptyMap()
             }.getOrElse { emptyMap() }
         }
     }

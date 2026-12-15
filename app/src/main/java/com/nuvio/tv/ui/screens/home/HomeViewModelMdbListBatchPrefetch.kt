@@ -1,6 +1,7 @@
 package com.nuvio.tv.ui.screens.home
 
 import androidx.lifecycle.viewModelScope
+import com.nuvio.tv.domain.model.MDBListRatings
 import com.nuvio.tv.domain.model.Meta
 import com.nuvio.tv.domain.model.MetaPreview
 import kotlinx.coroutines.CancellationException
@@ -10,8 +11,13 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 private const val ROW_FOCUS_DEBOUNCE_MS = 250L
+private const val MDB_BATCH_MAX_CONCURRENCY = 4
+private const val MDB_BATCH_CHUNK_SIZE = 8
+private val mdbBatchSemaphore = Semaphore(MDB_BATCH_MAX_CONCURRENCY)
 
 internal fun HomeViewModel.onFocusedRowChangedForMdbBatch(rowKey: String?) {
     if (rowKey == null) return
@@ -76,26 +82,37 @@ private suspend fun HomeViewModel.batchFetchRatingsForRowAndNext(focusedRowKey: 
 private suspend fun HomeViewModel.batchFetchRatingsForItems(items: List<MetaPreview>) {
     if (items.isEmpty()) return
 
+    val uniqueItems = items.distinctBy { it.id }
     try {
-        coroutineScope {
-            items.map { item ->
-                async(Dispatchers.IO) {
-                    try {
-                        val result = mdbListRepository.getRatingsForMeta(
-                            meta = item.toMdbMeta(),
-                            fallbackItemId = item.id,
-                            fallbackItemType = item.apiType
-                        )
-                        if (result != null) {
-                            updateCatalogItemMdbListRatings(item.id, result.ratings)
-                        } else {
-                            mdbBatchNegativeIds.add(item.id)
+        for (chunk in uniqueItems.chunked(MDB_BATCH_CHUNK_SIZE)) {
+            val resolvedBatch: Map<String, MDBListRatings> = coroutineScope {
+                chunk.map { item ->
+                    async(Dispatchers.IO) {
+                        mdbBatchSemaphore.withPermit {
+                            try {
+                                val result = mdbListRepository.getRatingsForMeta(
+                                    meta = item.toMdbMeta(),
+                                    fallbackItemId = item.id,
+                                    fallbackItemType = item.apiType
+                                )
+                                if (result != null) {
+                                    item.id to result.ratings
+                                } else {
+                                    mdbBatchNegativeIds.add(item.id)
+                                    null
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                null
+                            }
                         }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) { }
-                }
-            }.awaitAll()
+                    }
+                }.awaitAll().filterNotNull().toMap()
+            }
+            if (resolvedBatch.isNotEmpty()) {
+                updateCatalogItemsMdbListRatings(resolvedBatch)
+            }
         }
     } catch (e: CancellationException) {
         throw e

@@ -79,6 +79,27 @@ data class HomeUiState(
     val mdbListRatingOrder: List<String> = com.nuvio.tv.domain.model.MDBListSettings.DEFAULT_RATING_ORDER
 )
 
+internal suspend fun HomeUiState.resumeFromHome(
+    id: String,
+    type: String,
+    savedProgress: suspend () -> WatchProgress?
+): ContinueWatchingItem.InProgress? {
+    if (!type.equals("movie", true) && !type.equals("series", true) && !type.equals("anime", true)) return null
+    fun WatchProgress.matches() = contentId == id && contentType.equals(type, true) && isInProgress()
+    val current = continueWatchingItems.firstOrNull {
+        it is ContinueWatchingItem.InProgress && !it.shufflePlayback && it.progress.matches()
+    }
+    if (current is ContinueWatchingItem.InProgress) return current
+    return savedProgress()?.takeIf { it.matches() }?.let { ContinueWatchingItem.InProgress(it) }
+}
+
+internal fun HomeUiState.moviePreview(id: String): MetaPreview? {
+    fun MetaPreview.matches() = this.id == id && apiType.equals("movie", true)
+    return heroItems.firstOrNull { it.matches() }
+        ?: catalogRows.asSequence().flatMap { it.items.asSequence() }.firstOrNull { it.matches() }
+        ?: gridItems.asSequence().filterIsInstance<GridItem.Content>().map { it.item }.firstOrNull { it.matches() }
+}
+
 @Immutable
 sealed class ContinueWatchingItem {
     abstract val shufflePlayback: Boolean

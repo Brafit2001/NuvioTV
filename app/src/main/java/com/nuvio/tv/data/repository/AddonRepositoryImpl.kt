@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.launch
 import com.nuvio.tv.core.auth.AuthManager
 import com.nuvio.tv.core.sync.AddonSyncService
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -83,7 +84,8 @@ class AddonRepositoryImpl(
         private const val MANIFEST_CACHE_KEY = "manifests_v2"
         private const val LEGACY_MANIFEST_CACHE_KEY = "manifests"
         private const val MANIFEST_SUFFIX = "/manifest.json"
-        private const val MANIFEST_CACHE_TTL_MS = 6 * 60 * 60 * 1000L 
+        private const val MANIFEST_CACHE_TTL_MS = 6 * 60 * 60 * 1000L
+        private const val MANIFEST_PERSIST_DEBOUNCE_MS = 500L
     }
 
     private val syncScope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -126,6 +128,7 @@ class AddonRepositoryImpl(
     }
 
     private val gson = Gson()
+    private val manifestCacheMapType = object : TypeToken<Map<String, Addon>>() {}.type
     private val manifestCache = mutableMapOf<String, Addon>()
     private val manifestCacheLock = Any()
     private val manifestCacheRevision = MutableStateFlow(0L)
@@ -133,6 +136,8 @@ class AddonRepositoryImpl(
     private var lastManifestRefreshAttemptTime = 0L
     private var manifestRefreshJob: Job? = null
     private val manifestRefreshLock = Any()
+    private var persistManifestJob: Job? = null
+    private val persistManifestLock = Any()
 
     init {
         syncScope.launch { loadManifestCacheFromDisk() }
@@ -170,11 +175,17 @@ class AddonRepositoryImpl(
             if (!isCacheStale()) return
             lastManifestRefreshAttemptTime = clock()
             manifestRefreshJob = syncScope.launch {
+                val anyChanged = AtomicBoolean(false)
                 val refreshed = urls.map { url ->
                     async {
-                        fetchAddon(url)
+                        fetchAddonInternal(url, deferRevisionBump = true) {
+                            anyChanged.set(true)
+                        }
                     }
                 }.awaitAll()
+                if (anyChanged.get()) {
+                    bumpManifestCacheRevision()
+                }
                 // isCacheStale() is re-evaluated every time installedAddonsFlow's combine emits -
                 // on any addon add, remove, rename, enable or disable, and on any manifest cache
                 // mutation - so leaving the clock unset after a failed sweep makes each of those
@@ -199,8 +210,7 @@ class AddonRepositoryImpl(
                 prefs.edit().remove(LEGACY_MANIFEST_CACHE_KEY).apply()
             }
             val json = prefs.getString(MANIFEST_CACHE_KEY, null) ?: return@withContext
-            val type = object : TypeToken<Map<String, Addon>>() {}.type
-            val cached: Map<String, Addon> = gson.fromJson(json, type) ?: return@withContext
+            val cached: Map<String, Addon> = gson.fromJson(json, manifestCacheMapType) ?: return@withContext
             synchronized(manifestCacheLock) {
                 manifestCache.putAll(cached)
             }
@@ -212,13 +222,17 @@ class AddonRepositoryImpl(
     }
 
     private fun persistManifestCacheToDisk() {
-        syncScope.launch {
-            try {
-                val snapshot = synchronized(manifestCacheLock) { manifestCache.toMap() }
-                val prefs = context.getSharedPreferences(MANIFEST_CACHE_PREFS, Context.MODE_PRIVATE)
-                prefs.edit().putString(MANIFEST_CACHE_KEY, gson.toJson(snapshot)).apply()
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to persist manifest cache to disk", e)
+        synchronized(persistManifestLock) {
+            persistManifestJob?.cancel()
+            persistManifestJob = syncScope.launch {
+                delay(MANIFEST_PERSIST_DEBOUNCE_MS)
+                try {
+                    val snapshot = synchronized(manifestCacheLock) { manifestCache.toMap() }
+                    val prefs = context.getSharedPreferences(MANIFEST_CACHE_PREFS, Context.MODE_PRIVATE)
+                    prefs.edit().putString(MANIFEST_CACHE_KEY, gson.toJson(snapshot)).apply()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to persist manifest cache to disk", e)
+                }
             }
         }
     }
@@ -273,7 +287,7 @@ class AddonRepositoryImpl(
                                 // A placeholder carries no resources or catalogs, so it is not queried
                                 // for streams and contributes no catalog rows until a real manifest
                                 // arrives.
-                                (getCachedManifest(canonical) ?: when (val result = fetchAddon(url)) {
+                                (getCachedManifest(canonical) ?: when (val result = fetchAddonInternal(url, deferRevisionBump = true)) {
                                     is NetworkResult.Success -> result.data
                                     else -> placeholderAddon(canonical, userNames, enabled)
                                 }).copy(enabled = enabled)
@@ -295,7 +309,14 @@ class AddonRepositoryImpl(
 
     override fun getInstalledAddons(): Flow<List<Addon>> = installedAddonsFlow
 
-    override suspend fun fetchAddon(baseUrl: String): NetworkResult<Addon> {
+    override suspend fun fetchAddon(baseUrl: String): NetworkResult<Addon> =
+        fetchAddonInternal(baseUrl, deferRevisionBump = false)
+
+    private suspend fun fetchAddonInternal(
+        baseUrl: String,
+        deferRevisionBump: Boolean,
+        onManifestChanged: (() -> Unit)? = null
+    ): NetworkResult<Addon> {
         val cleanBaseUrl = canonicalizeUrl(baseUrl)
         val queryStart = cleanBaseUrl.indexOf('?')
         val basePath = if (queryStart >= 0) cleanBaseUrl.substring(0, queryStart).trimEnd('/') else cleanBaseUrl
@@ -305,7 +326,8 @@ class AddonRepositoryImpl(
         return when (val result = safeApiCall(context) { api.getManifest(manifestUrl) }) {
             is NetworkResult.Success -> {
                 val addon = result.data.toDomain(cleanBaseUrl)
-                if (putCachedManifestIfChanged(cleanBaseUrl, addon)) {
+                if (putCachedManifestIfChanged(cleanBaseUrl, addon, bumpRevision = !deferRevisionBump)) {
+                    onManifestChanged?.invoke()
                     Log.d(TAG, "Updated addon manifest cache url=$cleanBaseUrl version=${addon.version} configVersion=${addon.configVersion}")
                 }
                 NetworkResult.Success(addon)
@@ -474,7 +496,11 @@ class AddonRepositoryImpl(
     private fun getCachedManifest(url: String): Addon? =
         synchronized(manifestCacheLock) { manifestCache[url] }
 
-    private fun putCachedManifestIfChanged(url: String, addon: Addon): Boolean {
+    private fun putCachedManifestIfChanged(
+        url: String,
+        addon: Addon,
+        bumpRevision: Boolean = true
+    ): Boolean {
         val changed = synchronized(manifestCacheLock) {
             val existing = manifestCache[url]
             if (existing == null || hasManifestChanged(existing, addon)) {
@@ -486,7 +512,9 @@ class AddonRepositoryImpl(
         }
         if (changed) {
             persistManifestCacheToDisk()
-            bumpManifestCacheRevision()
+            if (bumpRevision) {
+                bumpManifestCacheRevision()
+            }
         }
         return changed
     }

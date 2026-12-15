@@ -3429,4 +3429,6 @@ Utilizas esta función bajo tu entera responsabilidad. P2P se puede desactivar e
     <string name="stream_resume_from_time">Reanudar desde %1$s</string>
     <string name="stream_resume_from_percent">Reanudar desde %1$d%%</string>
 
+    <string name="movie_audio_missing">Ningún enlace indica el idioma de audio.</string>
+    <string name="movie_audio_unconfirmed">No se pudo confirmar el audio elegido. La reproducción está en pausa.</string>
 </resources>

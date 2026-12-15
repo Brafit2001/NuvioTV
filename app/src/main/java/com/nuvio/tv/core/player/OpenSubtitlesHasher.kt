@@ -23,10 +23,11 @@ object OpenSubtitlesHasher {
     suspend fun compute(
         url: String,
         headers: Map<String, String>,
-        client: OkHttpClient = PlayerPlaybackNetworking.createHttpClient(headers)
+        client: OkHttpClient = PlayerPlaybackNetworking.createHttpClient(headers),
+        knownFileSize: Long? = null
     ): Result? = withContext(Dispatchers.IO) {
         try {
-            val fileSize = getContentLength(url, headers, client) ?: return@withContext null
+            val fileSize = getContentLength(url, headers, client, knownFileSize) ?: return@withContext null
             if (fileSize < CHUNK_SIZE * 2) return@withContext null
 
             var hash = fileSize
@@ -45,7 +46,8 @@ object OpenSubtitlesHasher {
     private fun getContentLength(
         url: String,
         headers: Map<String, String>,
-        client: OkHttpClient
+        client: OkHttpClient,
+        knownFileSize: Long?
     ): Long? {
         // Query the static probeInfoCache in PlayerMediaSourceFactory to bypass connection if possible
         try {
@@ -62,6 +64,10 @@ object OpenSubtitlesHasher {
             }
         } catch (_: Exception) {
             // Fallback to active network request if package/class is unresolved in tests or background scenarios
+        }
+
+        if (knownFileSize != null && knownFileSize > 0L) {
+            return knownFileSize
         }
 
         val requestBuilder = Request.Builder()
@@ -81,8 +87,14 @@ object OpenSubtitlesHasher {
                 if (!response.isSuccessful) return null
                 val lenStr = response.header("Content-Length")
                 val len = lenStr?.toLongOrNull() ?: response.body?.contentLength()
-                if (len == null) return null
-                if (len > 0) len else null
+                if (len == null || len <= 0L) return null
+                val acceptRanges = response.header("Accept-Ranges")
+                val acceptsRanges = acceptRanges == null || !acceptRanges.equals("none", ignoreCase = true)
+                runCatching {
+                    PlayerMediaSourceFactory.cacheProbeInfo(url, headers, len, acceptsRanges)
+                }
+                if (!acceptsRanges) return null
+                len
             }
         } catch (_: Exception) {
             null
@@ -113,27 +125,30 @@ object OpenSubtitlesHasher {
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful && response.code != 206) return 0L
             val stream: InputStream = response.body?.byteStream() ?: return 0L
-            val buf = ByteArray(LONG_SIZE)
+            val targetBytes = length.toInt()
+            val buf = ByteArray(targetBytes)
+            var totalRead = 0
+            while (totalRead < targetBytes) {
+                val n = stream.read(buf, totalRead, targetBytes - totalRead)
+                if (n < 0) break
+                totalRead += n
+            }
+            val fullLongs = totalRead / LONG_SIZE
             var sum = 0L
-            var remaining = length
-            while (remaining >= LONG_SIZE) {
-                var read = 0
-                while (read < LONG_SIZE) {
-                    val n = stream.read(buf, read, LONG_SIZE - read)
-                    if (n < 0) break
-                    read += n
-                }
-                if (read < LONG_SIZE) break
-                sum += buf.toLongLE()
-                remaining -= LONG_SIZE
+            var pos = 0
+            for (i in 0 until fullLongs) {
+                sum += buf.toLongLE(pos)
+                pos += LONG_SIZE
             }
             return sum
         }
     }
 
-    private fun ByteArray.toLongLE(): Long {
+    private fun ByteArray.toLongLE(offset: Int = 0): Long {
         var v = 0L
-        for (i in 0 until LONG_SIZE) v = v or ((this[i].toLong() and 0xFF) shl (i * 8))
+        for (i in 0 until LONG_SIZE) {
+            v = v or ((this[offset + i].toLong() and 0xFF) shl (i * 8))
+        }
         return v
     }
 }

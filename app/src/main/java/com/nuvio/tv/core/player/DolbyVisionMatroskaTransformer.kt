@@ -36,6 +36,7 @@ internal class DolbyVisionMatroskaTransformer(
 
     // Reused across samples; grows to the largest frame once.
     private val scratch = ExposedByteArrayOutputStream(64 * 1024)
+    private val hdr10PlusScratch = HevcHdr10PlusStripper.Scratch(64 * 1024)
 
     // Cached per-stream once resolved. SEI carrying mastering-display/CLL info
     // is typically only sent on keyframes, so we keep checking each sample
@@ -196,10 +197,12 @@ internal class DolbyVisionMatroskaTransformer(
         nalLengthFieldLength: Int
     ): ByteArray? {
         if (!stripHdr10PlusSei) return null
-        val stripped = HevcHdr10PlusStripper.stripHdr10PlusLengthDelimited(data, len, nalLengthFieldLength)
-        if (stripped != null) {
-            lastTransformedLength = stripped.size
-            return stripped
+        val changed = HevcHdr10PlusStripper.stripHdr10PlusLengthDelimited(
+            data, len, nalLengthFieldLength, hdr10PlusScratch
+        )
+        if (changed) {
+            lastTransformedLength = hdr10PlusScratch.out.size()
+            return hdr10PlusScratch.out.backingArray()
         }
         return null
     }

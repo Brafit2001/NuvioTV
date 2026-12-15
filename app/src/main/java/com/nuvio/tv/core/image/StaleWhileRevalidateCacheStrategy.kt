@@ -39,8 +39,22 @@ class StaleWhileRevalidateCacheStrategy(
         private const val TAG = "NuvioSWR"
         private const val REVALIDATION_COOLDOWN_MS = 10L * 60 * 1000 // 10 min
         private const val REVALIDATION_MAX_REQUESTS = 8
+        private const val MAX_REVALIDATED_ENTRIES = 512
         private val revalidatingUrls = ConcurrentHashMap.newKeySet<String>()
-        private val revalidatedAt = ConcurrentHashMap<String, Long>()
+        private val revalidatedAtLock = Any()
+        private val revalidatedAt = object : LinkedHashMap<String, Long>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean {
+                return size > MAX_REVALIDATED_ENTRIES
+            }
+        }
+
+        private fun getRevalidatedAt(url: String): Long? = synchronized(revalidatedAtLock) {
+            revalidatedAt[url]
+        }
+
+        private fun recordRevalidatedAt(url: String, timestampMs: Long) = synchronized(revalidatedAtLock) {
+            revalidatedAt[url] = timestampMs
+        }
     }
 
     private val revalidationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -67,7 +81,7 @@ class StaleWhileRevalidateCacheStrategy(
             )
         ) {
             val url = networkRequest.url
-            val lastRevalidated = revalidatedAt[url]
+            val lastRevalidated = getRevalidatedAt(url)
             val now = System.currentTimeMillis()
             if (lastRevalidated == null || (now - lastRevalidated) > REVALIDATION_COOLDOWN_MS) {
                 scheduleBackgroundRevalidation(url, cacheResponse)
@@ -95,20 +109,39 @@ class StaleWhileRevalidateCacheStrategy(
         }
     }
 
+    private fun buildRevalidationRequest(
+        url: String,
+        cachedResponse: NetworkResponse,
+        headOnly: Boolean,
+    ): Request {
+        val requestBuilder = Request.Builder().url(url)
+        if (headOnly) {
+            requestBuilder.head()
+        }
+        cachedResponse.headers["etag"]?.let {
+            requestBuilder.addHeader("If-None-Match", it)
+        }
+        cachedResponse.headers["last-modified"]?.let {
+            requestBuilder.addHeader("If-Modified-Since", it)
+        }
+        return requestBuilder.build()
+    }
+
     private fun scheduleBackgroundRevalidation(url: String, cachedResponse: NetworkResponse) {
         if (!revalidatingUrls.add(url)) return
 
         revalidationScope.launch {
             try {
-                val requestBuilder = Request.Builder().url(url)
-                cachedResponse.headers["etag"]?.let {
-                    requestBuilder.addHeader("If-None-Match", it)
+                val client = quietRevalidationClient()
+                var response = client.newCall(
+                    buildRevalidationRequest(url, cachedResponse, headOnly = true)
+                ).execute()
+                if (response.code == 405 || response.code == 501) {
+                    response.close()
+                    response = client.newCall(
+                        buildRevalidationRequest(url, cachedResponse, headOnly = false)
+                    ).execute()
                 }
-                cachedResponse.headers["last-modified"]?.let {
-                    requestBuilder.addHeader("If-Modified-Since", it)
-                }
-
-                val response = quietRevalidationClient().newCall(requestBuilder.build()).execute()
                 try {
                     when (
                         classifyRevalidationResponse(
@@ -139,7 +172,7 @@ class StaleWhileRevalidateCacheStrategy(
                 }
             } finally {
                 revalidatingUrls.remove(url)
-                revalidatedAt[url] = System.currentTimeMillis()
+                recordRevalidatedAt(url, System.currentTimeMillis())
             }
         }
     }

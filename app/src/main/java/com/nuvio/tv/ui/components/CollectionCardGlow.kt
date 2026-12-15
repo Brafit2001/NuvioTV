@@ -3,6 +3,7 @@ package com.nuvio.tv.ui.components
 import com.nuvio.tv.ui.theme.NuvioTheme
 
 import android.graphics.Bitmap
+import android.util.LruCache
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -25,6 +26,8 @@ import coil3.request.SuccessResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.max
+
+private val collectionGlowColorCache = LruCache<String, Color>(128)
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -49,8 +52,9 @@ fun rememberArtworkBackedFocusGlow(
     if (!enabled) return Glow.None
 
     val context = LocalContext.current
+    val cachedColor = if (!imageUrl.isNullOrBlank()) collectionGlowColorCache.get(imageUrl) else null
     var glowColor by remember(imageUrl, fallbackSeed, fallbackColor) {
-        mutableStateOf(deriveFallbackGlowColor(fallbackSeed, fallbackColor))
+        mutableStateOf(cachedColor ?: deriveFallbackGlowColor(fallbackSeed, fallbackColor))
     }
 
     LaunchedEffect(context, imageUrl, fallbackSeed, fallbackColor, enabled) {
@@ -65,6 +69,12 @@ fun rememberArtworkBackedFocusGlow(
             return@LaunchedEffect
         }
 
+        val hit = collectionGlowColorCache.get(imageUrl)
+        if (hit != null) {
+            glowColor = hit
+            return@LaunchedEffect
+        }
+
         glowColor = withContext(Dispatchers.IO) {
             val request = ImageRequest.Builder(context)
                 .data(imageUrl)
@@ -74,8 +84,13 @@ fun rememberArtworkBackedFocusGlow(
             val result = context.imageLoader.execute(request)
             val image = (result as? SuccessResult)?.image ?: return@withContext fallback
             val bitmap = (image as? coil3.BitmapImage)?.bitmap ?: return@withContext fallback
-            sampledGlowColor(bitmap)
-                ?: fallback
+            val sampled = sampledGlowColor(bitmap)
+            if (sampled != null) {
+                collectionGlowColorCache.put(imageUrl, sampled)
+                sampled
+            } else {
+                fallback
+            }
         }
     }
 

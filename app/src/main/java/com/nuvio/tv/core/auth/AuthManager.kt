@@ -36,6 +36,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -102,6 +103,9 @@ class AuthManager @Inject constructor(
     private var cachedEffectiveUserSourceUserId: String? = null
     private var startupAuthDiagnostics: AuthDiagnosticsSession? = null
     private var startupAuthCompleted = false
+    private var backgroundValidationJob: Job? = null
+    @Volatile
+    private var backgroundValidationToken: String? = null
 
     init {
         observeSessionStatus()
@@ -133,12 +137,26 @@ class AuthManager @Inject constructor(
                             if (user.email.isNullOrBlank()) {
                                 clearInvalidRemoteSession()
                                 finishStartupAuthDiagnostics("signed_out", "authenticated_session_missing_email")
-                            } else if (!validateAuthenticatedSession(force = false)) {
-                                finishStartupAuthDiagnostics("signed_out", "authenticated_session_invalid")
                             } else {
+                                // Emit cached FullAccount immediately so cold-start UI renders
+                                // without waiting on the remote /auth/v1/user validation RPC.
                                 _authState.value = AuthState.FullAccount(userId = user.id, email = user.email!!)
-                                authSessionNoticeDataStore.markNuvioAuthenticated()
-                                finishStartupAuthDiagnostics("success", "authenticated_session_validated")
+                                val currentToken = auth.currentAccessTokenOrNull()
+                                val alreadyValidatingSameToken =
+                                    backgroundValidationJob?.isActive == true &&
+                                    currentToken != null &&
+                                    backgroundValidationToken == currentToken
+                                if (!alreadyValidatingSameToken) {
+                                    backgroundValidationToken = currentToken
+                                    backgroundValidationJob = scope.launch {
+                                        authSessionNoticeDataStore.markNuvioAuthenticated()
+                                        if (!validateAuthenticatedSession(force = false)) {
+                                            finishStartupAuthDiagnostics("signed_out", "authenticated_session_invalid")
+                                        } else {
+                                            finishStartupAuthDiagnostics("success", "authenticated_session_validated")
+                                        }
+                                    }
+                                }
                             }
                         } else {
                             clearInvalidRemoteSession()
@@ -179,6 +197,7 @@ class AuthManager @Inject constructor(
                                 }
                             }
                         } else {
+                            cancelBackgroundValidation()
                             handleUnexpectedSignedOut()
                             finishStartupAuthDiagnostics("signed_out", "startup_no_refresh_token")
                         }
@@ -376,6 +395,7 @@ class AuthManager @Inject constructor(
     }
 
     suspend fun signOut(explicit: Boolean = true) {
+        cancelBackgroundValidation()
         sessionValidator.reset()
         if (explicit) {
             authSessionNoticeDataStore.markNuvioExplicitLogout()
@@ -395,6 +415,7 @@ class AuthManager @Inject constructor(
 
     suspend fun prepareForServerSwitch(): Result<Unit> {
         val hadSession = auth.currentSessionOrNull() != null || _authState.value is AuthState.FullAccount
+        cancelBackgroundValidation()
         sessionValidator.reset()
         val sessionClearResult = runCatching { auth.clearSession() }
         if (sessionClearResult.isFailure) return sessionClearResult
@@ -409,6 +430,12 @@ class AuthManager @Inject constructor(
     fun clearEffectiveUserIdCache() {
         cachedEffectiveUserId = null
         cachedEffectiveUserSourceUserId = null
+    }
+
+    private fun cancelBackgroundValidation() {
+        backgroundValidationJob?.cancel()
+        backgroundValidationJob = null
+        backgroundValidationToken = null
     }
 
     private suspend fun handleUnexpectedSignedOut() {

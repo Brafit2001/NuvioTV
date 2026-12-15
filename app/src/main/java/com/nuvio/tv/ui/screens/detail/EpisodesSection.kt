@@ -115,7 +115,7 @@ private const val EPISODE_CARD_CONTENT_TYPE = "episode_card"
 private const val EPISODE_SCROLL_REPEAT_THROTTLE_MS = 80L
 private const val EPISODE_RESTORE_FALLBACK_MS = 250L
 private const val EPISODE_RESTORE_FOCUS_ATTEMPTS = 24
-private const val EPISODE_OVERLAY_PREFETCH_DELAY_MS = 120L
+private const val EPISODE_OVERLAY_PREFETCH_DELAY_MS = 600L
 private const val SEASON_EDGE_PIN_COUNT = 4
 
 @OptIn(ExperimentalTvMaterial3Api::class, androidx.compose.ui.ExperimentalComposeUiApi::class)

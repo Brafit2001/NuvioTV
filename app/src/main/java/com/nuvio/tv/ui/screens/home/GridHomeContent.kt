@@ -73,9 +73,12 @@ import androidx.tv.material3.CardDefaults
 import androidx.tv.material3.Icon
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
 import com.nuvio.tv.domain.model.CollectionFolder
 import com.nuvio.tv.domain.model.CardDepthSurface
 import com.nuvio.tv.domain.model.MetaPreview
@@ -102,6 +105,7 @@ fun GridHomeContent(
     uiState: HomeUiState,
     gridFocusState: HomeScreenFocusState,
     onNavigateToDetail: (String, String, String) -> Unit,
+    onCatalogClick: (String, String, String) -> Unit = onNavigateToDetail,
     onContinueWatchingClick: (ContinueWatchingItem) -> Unit,
     onContinueWatchingStartFromBeginning: (ContinueWatchingItem) -> Unit = {},
     onContinueWatchingPlayManually: (ContinueWatchingItem) -> Unit = {},
@@ -143,18 +147,24 @@ fun GridHomeContent(
     val activeCwRowKey = remember { mutableStateOf<String?>(null) }
     val cwPendingScrollToStart = remember { mutableIntStateOf(0) }
     val upcomingPendingScrollToStart = remember { mutableIntStateOf(0) }
-    BackHandler(enabled = contentHasFocus.value && run {
-        val key = activeCwRowKey.value ?: return@run false
-        val idx = if (key == "continue_watching") lastFocusedCwIndex.intValue else lastFocusedUpcomingIndex.intValue
-        idx > 0
-    }) {
-        val key = activeCwRowKey.value ?: return@BackHandler
-        if (key == "continue_watching") {
-            lastFocusedCwIndex.intValue = 0
-            cwPendingScrollToStart.intValue++
-        } else {
-            lastFocusedUpcomingIndex.intValue = 0
-            upcomingPendingScrollToStart.intValue++
+    val shouldInterceptBack = remember {
+        derivedStateOf {
+            if (!contentHasFocus.value) return@derivedStateOf false
+            val key = activeCwRowKey.value ?: return@derivedStateOf false
+            val idx = if (key == "continue_watching") lastFocusedCwIndex.intValue else lastFocusedUpcomingIndex.intValue
+            idx > 0
+        }
+    }
+    GridIsolatedReadScope {
+        BackHandler(enabled = shouldInterceptBack.value) {
+            val key = activeCwRowKey.value ?: return@BackHandler
+            if (key == "continue_watching") {
+                lastFocusedCwIndex.intValue = 0
+                cwPendingScrollToStart.intValue++
+            } else {
+                lastFocusedUpcomingIndex.intValue = 0
+                upcomingPendingScrollToStart.intValue++
+            }
         }
     }
 
@@ -367,6 +377,40 @@ fun GridHomeContent(
         return
     }
 
+    val cwDetailsClick = remember(onNavigateToDetail) {
+        { item: ContinueWatchingItem ->
+            onNavigateToDetail(
+                when (item) {
+                    is ContinueWatchingItem.InProgress -> item.progress.contentId
+                    is ContinueWatchingItem.NextUp -> item.info.contentId
+                },
+                when (item) {
+                    is ContinueWatchingItem.InProgress -> item.progress.contentType
+                    is ContinueWatchingItem.NextUp -> item.info.contentType
+                },
+                ""
+            )
+        }
+    }
+    val cwRemoveItem = remember(onRemoveContinueWatching) {
+        { item: ContinueWatchingItem ->
+            val contentId = when (item) {
+                is ContinueWatchingItem.InProgress -> item.progress.contentId
+                is ContinueWatchingItem.NextUp -> item.info.contentId
+            }
+            val season = when (item) {
+                is ContinueWatchingItem.InProgress -> item.progress.season
+                is ContinueWatchingItem.NextUp -> item.info.seedSeason
+            }
+            val episode = when (item) {
+                is ContinueWatchingItem.InProgress -> item.progress.episode
+                is ContinueWatchingItem.NextUp -> item.info.seedEpisode
+            }
+            val isNextUp = item is ContinueWatchingItem.NextUp
+            onRemoveContinueWatching(contentId, season, episode, isNextUp)
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize().background(NuvioTheme.colors.Background)) {
         val contentFocusRequester = LocalContentFocusRequester.current
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -507,9 +551,9 @@ fun GridHomeContent(
                                     val idx = gridItem.items.indexOfFirst { it.id == item.id }
                                     if (idx >= 0) savedHeroIndex.intValue = idx
                                 },
-                                onItemClick = remember(onNavigateToDetail) {
+                                onItemClick = remember(onCatalogClick) {
                                     { item ->
-                                        onNavigateToDetail(
+                                        onCatalogClick(
                                             item.id,
                                             item.apiType,
                                             ""
@@ -548,41 +592,16 @@ fun GridHomeContent(
                         focusRequesters = cwFocusRequesters,
                         rowFocusRequester = cwRowFocusRequester,
                         listState = cwListState,
-                        onItemFocused = { lastFocusedCwIndex.intValue = it; activeCwRowKey.value = "continue_watching" },
+                        onItemFocused = remember {
+                            { idx: Int -> lastFocusedCwIndex.intValue = idx; activeCwRowKey.value = "continue_watching" }
+                        },
                         onItemClick = onContinueWatchingClick,
                         onStartFromBeginning = onContinueWatchingStartFromBeginning,
                         showManualPlayOption = showContinueWatchingManualPlayOption,
                         onPlayManually = onContinueWatchingPlayManually,
-                        onDetailsClick = { item ->
-                            onNavigateToDetail(
-                                when (item) {
-                                    is ContinueWatchingItem.InProgress -> item.progress.contentId
-                                    is ContinueWatchingItem.NextUp -> item.info.contentId
-                                },
-                                when (item) {
-                                    is ContinueWatchingItem.InProgress -> item.progress.contentType
-                                    is ContinueWatchingItem.NextUp -> item.info.contentType
-                                },
-                                ""
-                            )
-                        },
+                        onDetailsClick = cwDetailsClick,
                         onMarkWatched = onMarkContinueWatchingWatched,
-                        onRemoveItem = { item ->
-                            val contentId = when (item) {
-                                is ContinueWatchingItem.InProgress -> item.progress.contentId
-                                is ContinueWatchingItem.NextUp -> item.info.contentId
-                            }
-                            val season = when (item) {
-                                is ContinueWatchingItem.InProgress -> item.progress.season
-                                is ContinueWatchingItem.NextUp -> item.info.seedSeason
-                            }
-                            val episode = when (item) {
-                                is ContinueWatchingItem.InProgress -> item.progress.episode
-                                is ContinueWatchingItem.NextUp -> item.info.seedEpisode
-                            }
-                            val isNextUp = item is ContinueWatchingItem.NextUp
-                            onRemoveContinueWatching(contentId, season, episode, isNextUp)
-                        },
+                        onRemoveItem = cwRemoveItem,
                         blurUnwatchedEpisodes = uiState.blurUnwatchedEpisodes,
                         useEpisodeThumbnails = uiState.useEpisodeThumbnailsInCw,
                         cardStyle = uiState.continueWatchingCardStyle,
@@ -624,41 +643,16 @@ fun GridHomeContent(
                         focusRequesters = upcomingFocusRequesters,
                         rowFocusRequester = upcomingRowFocusRequester,
                         listState = upcomingListState,
-                        onItemFocused = { lastFocusedUpcomingIndex.intValue = it; activeCwRowKey.value = "upcoming_section" },
+                        onItemFocused = remember {
+                            { idx: Int -> lastFocusedUpcomingIndex.intValue = idx; activeCwRowKey.value = "upcoming_section" }
+                        },
                         onItemClick = onContinueWatchingClick,
                         onStartFromBeginning = onContinueWatchingStartFromBeginning,
                         showManualPlayOption = showContinueWatchingManualPlayOption,
                         onPlayManually = onContinueWatchingPlayManually,
-                        onDetailsClick = { item ->
-                            onNavigateToDetail(
-                                when (item) {
-                                    is ContinueWatchingItem.InProgress -> item.progress.contentId
-                                    is ContinueWatchingItem.NextUp -> item.info.contentId
-                                },
-                                when (item) {
-                                    is ContinueWatchingItem.InProgress -> item.progress.contentType
-                                    is ContinueWatchingItem.NextUp -> item.info.contentType
-                                },
-                                ""
-                            )
-                        },
+                        onDetailsClick = cwDetailsClick,
                         onMarkWatched = onMarkContinueWatchingWatched,
-                        onRemoveItem = { item ->
-                            val contentId = when (item) {
-                                is ContinueWatchingItem.InProgress -> item.progress.contentId
-                                is ContinueWatchingItem.NextUp -> item.info.contentId
-                            }
-                            val season = when (item) {
-                                is ContinueWatchingItem.InProgress -> item.progress.season
-                                is ContinueWatchingItem.NextUp -> item.info.seedSeason
-                            }
-                            val episode = when (item) {
-                                is ContinueWatchingItem.InProgress -> item.progress.episode
-                                is ContinueWatchingItem.NextUp -> item.info.seedEpisode
-                            }
-                            val isNextUp = item is ContinueWatchingItem.NextUp
-                            onRemoveContinueWatching(contentId, season, episode, isNextUp)
-                        },
+                        onRemoveItem = cwRemoveItem,
                         blurUnwatchedEpisodes = uiState.blurUnwatchedEpisodes,
                         useEpisodeThumbnails = uiState.useEpisodeThumbnailsInCw,
                         cardStyle = uiState.continueWatchingCardStyle,
@@ -710,9 +704,9 @@ fun GridHomeContent(
                                     val idx = gridItem.items.indexOfFirst { it.id == item.id }
                                     if (idx >= 0) savedHeroIndex.intValue = idx
                                 },
-                                onItemClick = remember(onNavigateToDetail) {
+                                onItemClick = remember(onCatalogClick) {
                                     { item ->
-                                        onNavigateToDetail(
+                                        onCatalogClick(
                                             item.id,
                                             item.apiType,
                                             ""
@@ -776,9 +770,9 @@ fun GridHomeContent(
                                     onItemFocus(gridItem.item)
                                 }
                             },
-                            onClick = remember(gridItem.item, gridItem.addonBaseUrl) {
+                            onClick = remember(gridItem.item, gridItem.addonBaseUrl, onCatalogClick) {
                                 {
-                                    onNavigateToDetail(
+                                    onCatalogClick(
                                         gridItem.item.id,
                                         gridItem.item.apiType,
                                         gridItem.addonBaseUrl
@@ -815,12 +809,14 @@ fun GridHomeContent(
                                 }
                             },
                             label = catalogSeeAllLabel,
-                            onClick = {
-                                onNavigateToCatalogSeeAll(
-                                    gridItem.catalogId,
-                                    gridItem.addonId,
-                                    gridItem.type
-                                )
+                            onClick = remember(gridItem.catalogId, gridItem.addonId, gridItem.type, onNavigateToCatalogSeeAll) {
+                                {
+                                    onNavigateToCatalogSeeAll(
+                                        gridItem.catalogId,
+                                        gridItem.addonId,
+                                        gridItem.type
+                                    )
+                                }
                             }
                         )
                     }
@@ -945,7 +941,7 @@ private fun SeeAllGridCard(
     label: String? = null,
     modifier: Modifier = Modifier
 ) {
-    val seeAllCardShape = RoundedCornerShape(posterCardStyle.cornerRadius)
+    val seeAllCardShape = remember(posterCardStyle.cornerRadius) { RoundedCornerShape(posterCardStyle.cornerRadius) }
     val cardDepthStyle = LocalCardDepthStyle.current
     val globalLandscape = LocalLandscapePosterMode.current
     val effectiveCardHeight = if (globalLandscape) {
@@ -1023,6 +1019,15 @@ private fun SeeAllGridCard(
     }
 }
 
+private val GridFolderTitleGradient = Brush.verticalGradient(
+    colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.7f))
+)
+
+@Composable
+private fun GridIsolatedReadScope(content: @Composable () -> Unit) {
+    content()
+}
+
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 private fun GridCollectionFolderCard(
@@ -1035,8 +1040,10 @@ private fun GridCollectionFolderCard(
     onFocused: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    val cardShape = RoundedCornerShape(posterCardStyle.cornerRadius)
+    val cardShape = remember(posterCardStyle.cornerRadius) { RoundedCornerShape(posterCardStyle.cornerRadius) }
     val cardDepthStyle = LocalCardDepthStyle.current
+    val context = LocalContext.current
+    val density = LocalDensity.current
     var isFocused by remember { mutableStateOf(false) }
     val cardGlow = rememberArtworkBackedCardGlow(
         imageUrl = folder.coverImageUrl,
@@ -1047,6 +1054,12 @@ private fun GridCollectionFolderCard(
         PosterShape.LANDSCAPE -> 16f / 9f
         PosterShape.SQUARE -> 1f
         PosterShape.POSTER -> posterCardStyle.aspectRatio
+    }
+    val requestWidthPx = remember(density, posterCardStyle.width) {
+        with(density) { posterCardStyle.width.roundToPx() }.coerceAtLeast(1)
+    }
+    val requestHeightPx = remember(requestWidthPx, folderAspectRatio) {
+        (requestWidthPx / folderAspectRatio).toInt().coerceAtLeast(1)
     }
     Card(
         onClick = onClick,
@@ -1084,8 +1097,15 @@ private fun GridCollectionFolderCard(
         ) {
             val activeImageUrl = collectionFolderCardImageUrl(folder, isFocused)
             if (!activeImageUrl.isNullOrBlank()) {
+                val coverRequest = remember(context, activeImageUrl, requestWidthPx, requestHeightPx) {
+                    ImageRequest.Builder(context)
+                        .data(activeImageUrl)
+                        .memoryCacheKey("${activeImageUrl}_${requestWidthPx}x${requestHeightPx}")
+                        .size(width = requestWidthPx, height = requestHeightPx)
+                        .build()
+                }
                 AsyncImage(
-                    model = activeImageUrl,
+                    model = coverRequest,
                     contentDescription = folder.title,
                     modifier = Modifier.fillMaxSize().clip(cardShape),
                     contentScale = ContentScale.FillBounds
@@ -1107,19 +1127,26 @@ private fun GridCollectionFolderCard(
             // GIF overlay: show on top of cover image or emoji, visible only once loaded
             val focusGifUrl = if (isFocused && folder.focusGifEnabled) folder.focusGifUrl else null
             if (!focusGifUrl.isNullOrBlank()) {
+                val gifRequest = remember(context, focusGifUrl, requestWidthPx, requestHeightPx) {
+                    ImageRequest.Builder(context)
+                        .data(focusGifUrl)
+                        .memoryCacheKey("${focusGifUrl}_${requestWidthPx}x${requestHeightPx}")
+                        .size(width = requestWidthPx, height = requestHeightPx)
+                        .build()
+                }
                 var gifLoaded by remember(focusGifUrl) { mutableStateOf(false) }
-                val gifAlpha by animateFloatAsState(
+                val gifAlphaState = animateFloatAsState(
                     targetValue = if (gifLoaded) 1f else 0f,
                     animationSpec = tween(durationMillis = 200),
                     label = "gifFadeIn"
                 )
                 AsyncImage(
-                    model = focusGifUrl,
+                    model = gifRequest,
                     contentDescription = null,
                     modifier = Modifier
                         .fillMaxSize()
                         .clip(cardShape)
-                        .graphicsLayer { alpha = gifAlpha },
+                        .graphicsLayer { alpha = gifAlphaState.value },
                     contentScale = ContentScale.FillBounds,
                     onSuccess = { gifLoaded = true }
                 )
@@ -1130,11 +1157,7 @@ private fun GridCollectionFolderCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.BottomCenter)
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.7f))
-                            )
-                        )
+                        .background(GridFolderTitleGradient)
                         .padding(NuvioTheme.spacing.sm),
                     contentAlignment = Alignment.Center
                 ) {

@@ -11,9 +11,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 
 object SentryInitializer {
     private val droppedIssueText = listOf(
@@ -21,19 +19,20 @@ object SentryInitializer {
         "File IO on Main Thread"
     )
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val initLock = Any()
     @Volatile private var started = false
     @Volatile private var active = false
 
     fun start(application: Application, settings: SentrySettingsDataStore) {
-        if (started) return
-        started = true
-        val initialEnabled = runBlocking(Dispatchers.IO) {
-            settings.enabled.first()
+        synchronized(initLock) {
+            if (started) return
+            started = true
         }
-        applyEnabled(application, initialEnabled)
         scope.launch {
             settings.enabled.distinctUntilChanged().collect { enabled ->
-                applyEnabled(application, enabled)
+                synchronized(initLock) {
+                    applyEnabled(application, enabled)
+                }
             }
         }
     }

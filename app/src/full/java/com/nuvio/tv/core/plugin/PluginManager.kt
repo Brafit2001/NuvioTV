@@ -74,17 +74,23 @@ class PluginManager @Inject constructor(
     private val externalExtensionLoader: ExternalExtensionLoader,
     private val externalExtensionRunner: ExternalExtensionRunner
 ) {
-    private val moshi = Moshi.Builder()
-        .addLast(KotlinJsonAdapterFactory())
-        .build()
-    
-    private val manifestAdapter = moshi.adapter(PluginManifest::class.java)
-    
-    private val httpClient = OkHttpClient.Builder()
-        .dns(com.nuvio.tv.core.network.IPv4FirstDns())
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .build()
+    private val moshi: Moshi by lazy {
+        Moshi.Builder()
+            .addLast(KotlinJsonAdapterFactory())
+            .build()
+    }
+
+    private val manifestAdapter by lazy {
+        moshi.adapter(PluginManifest::class.java)
+    }
+
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .dns(com.nuvio.tv.core.network.IPv4FirstDns())
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
 
     private fun sha256Hex(text: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
@@ -217,7 +223,7 @@ class PluginManager @Inject constructor(
 
     
     @OptIn(ExperimentalCoroutinesApi::class)
-    private val pluginDispatcher: CoroutineDispatcher =
+    private val pluginDispatcher: CoroutineDispatcher by lazy {
         Executors.newFixedThreadPool(MAX_CONCURRENT_SCRAPERS) { runnable ->
             Thread({
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
@@ -226,10 +232,12 @@ class PluginManager @Inject constructor(
                 isDaemon = true
             }
         }.asCoroutineDispatcher()
+    }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    private val scraperOrchestrationDispatcher: CoroutineDispatcher =
+    private val scraperOrchestrationDispatcher: CoroutineDispatcher by lazy {
         Dispatchers.IO.limitedParallelism(MAX_CONCURRENT_SCRAPERS)
+    }
     
     // Flow of all repositories
     val repositories: Flow<List<PluginRepository>> = dataStore.repositories

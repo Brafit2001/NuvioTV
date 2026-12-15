@@ -44,6 +44,9 @@ class AddonPreferences @Inject constructor(
     }.distinctUntilChanged()
 
     private val gson = Gson()
+    private val stringListType = object : TypeToken<List<String>>() {}.type
+    private val stringMapType = object : TypeToken<Map<String, String>>() {}.type
+    private val stringBooleanMapType = object : TypeToken<Map<String, Boolean>>() {}.type
     private val orderedUrlsKey = stringPreferencesKey("installed_addon_urls_ordered")
     private val legacyUrlsKey = stringSetPreferencesKey("installed_addon_urls")
     private val userSetNamesKey = stringPreferencesKey("addon_user_set_names")
@@ -64,24 +67,26 @@ class AddonPreferences @Inject constructor(
     }
 
     val installedAddonUrls: Flow<List<String>> = effectiveProfileIdFlow.flatMapLatest { pid ->
-        factory.get(pid, FEATURE).data.map { preferences ->
-            val json = preferences[orderedUrlsKey]
-            if (json != null) {
-                parseUrlList(json)
-            } else {
-                val legacySet = preferences[legacyUrlsKey] ?: getDefaultAddons()
-                legacySet.toList()
+        factory.get(pid, FEATURE).data
+            .map { preferences -> preferences[orderedUrlsKey] to preferences[legacyUrlsKey] }
+            .distinctUntilChanged()
+            .map { (json, legacySet) ->
+                if (json != null) {
+                    parseUrlList(json)
+                } else {
+                    (legacySet ?: getDefaultAddons()).toList()
+                }
             }
-        }
-    }
+    }.distinctUntilChanged()
 
     val addonEnabledStates: Flow<Map<String, Boolean>> = effectiveProfileIdFlow.flatMapLatest { pid ->
-        factory.get(pid, FEATURE).data.map { preferences ->
-            preferences[addonEnabledStatesKey]
-                ?.let(::parseEnabledStateMap)
-                .orEmpty()
-        }
-    }
+        factory.get(pid, FEATURE).data
+            .map { preferences -> preferences[addonEnabledStatesKey] }
+            .distinctUntilChanged()
+            .map { json ->
+                json?.let(::parseEnabledStateMap).orEmpty()
+            }
+    }.distinctUntilChanged()
 
     suspend fun ensureMigrated() {
         val ds = store()
@@ -191,19 +196,20 @@ class AddonPreferences @Inject constructor(
 
     private fun parseUrlList(json: String): List<String> {
         return try {
-            val type = object : TypeToken<List<String>>() {}.type
-            gson.fromJson(json, type) ?: getDefaultAddons().toList()
+            gson.fromJson(json, stringListType) ?: getDefaultAddons().toList()
         } catch (e: Exception) {
             getDefaultAddons().toList()
         }
     }
 
     val userSetNames: Flow<Map<String, String>> = effectiveProfileIdFlow.flatMapLatest { pid ->
-        factory.get(pid, FEATURE).data.map { preferences ->
-            val json = preferences[userSetNamesKey]
-            if (json != null) parseNameMap(json) else emptyMap()
-        }
-    }
+        factory.get(pid, FEATURE).data
+            .map { preferences -> preferences[userSetNamesKey] }
+            .distinctUntilChanged()
+            .map { json ->
+                if (json != null) parseNameMap(json) else emptyMap()
+            }
+    }.distinctUntilChanged()
 
     suspend fun setUserSetNames(names: Map<String, String>) {
         store().edit { preferences ->
@@ -215,8 +221,7 @@ class AddonPreferences @Inject constructor(
 
     private fun parseNameMap(json: String): Map<String, String> {
         return try {
-            val type = object : TypeToken<Map<String, String>>() {}.type
-            val parsed: Map<String, String> = gson.fromJson(json, type) ?: emptyMap()
+            val parsed: Map<String, String> = gson.fromJson(json, stringMapType) ?: emptyMap()
             parsed.mapKeys { (url, _) -> canonicalizeUrl(url) }
         } catch (e: Exception) {
             emptyMap()
@@ -230,8 +235,7 @@ class AddonPreferences @Inject constructor(
 
     private fun parseEnabledStateMap(json: String): Map<String, Boolean> {
         return try {
-            val type = object : TypeToken<Map<String, Boolean>>() {}.type
-            val parsed: Map<String, Boolean> = gson.fromJson(json, type) ?: emptyMap()
+            val parsed: Map<String, Boolean> = gson.fromJson(json, stringBooleanMapType) ?: emptyMap()
             parsed.mapKeys { (url, _) -> canonicalizeUrl(url) }
         } catch (e: Exception) {
             emptyMap()

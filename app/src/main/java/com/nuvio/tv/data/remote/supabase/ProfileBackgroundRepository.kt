@@ -18,12 +18,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -51,18 +56,21 @@ class ProfileBackgroundRepository @Inject constructor(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val hydrationMutex = Mutex()
+    private val downloadSemaphore = Semaphore(3)
+    private val cachedFileById = ConcurrentHashMap<String, File>()
     private val _catalog = MutableStateFlow<List<ProfileBackgroundCatalogItem>>(emptyList())
     val catalog: StateFlow<List<ProfileBackgroundCatalogItem>> = _catalog.asStateFlow()
-    private var remoteCatalog = emptyList<SupabaseProfileBackgroundCatalogItem>()
+    @Volatile private var remoteCatalog = emptyList<SupabaseProfileBackgroundCatalogItem>()
     private var catalogLoadJob: Job? = null
     private var assetLoadJob: Job? = null
-    private var cacheHydrated = false
-    private var remoteLoaded = false
+    @Volatile private var cacheHydrated = false
+    @Volatile private var remoteLoaded = false
 
     fun ensureLoaded() {
-        hydrateFromCacheIfNeeded()
         if (remoteLoaded || catalogLoadJob?.isActive == true) return
         catalogLoadJob = scope.launch {
+            hydrateFromCacheIfNeeded()
             try {
                 val items = postgrest.rpc("get_member_profile_background_catalog")
                     .decodeList<SupabaseProfileBackgroundCatalogItem>()
@@ -80,21 +88,17 @@ class ProfileBackgroundRepository @Inject constructor(
 
     fun loadSelectedAndPreload(id: String) {
         ensureLoaded()
-        remoteCatalog.firstOrNull { it.id == id }?.let(::loadCachedAndPublish)
-            ?: loadUnindexedCachedSelection(id)
         assetLoadJob?.cancel()
         assetLoadJob = scope.launch {
+            hydrateFromCacheIfNeeded()
+            remoteCatalog.firstOrNull { it.id == id }?.let(::loadCachedAndPublish)
+                ?: loadUnindexedCachedSelection(id)
             val initialSelected = remoteCatalog.firstOrNull { it.id == id }
             initialSelected?.let { loadAndPublish(it) }
             catalogLoadJob?.join()
             val selected = remoteCatalog.firstOrNull { it.id == id } ?: return@launch
             if (selected.assetVersion != initialSelected?.assetVersion) loadAndPublish(selected)
-            coroutineScope {
-                remoteCatalog
-                    .filterNot { it.id == id }
-                    .map { item -> launch { loadAndPublish(item) } }
-                    .joinAll()
-            }
+            preload(remoteCatalog.filterNot { it.id == id })
         }
     }
 
@@ -102,6 +106,7 @@ class ProfileBackgroundRepository @Inject constructor(
         ensureLoaded()
         assetLoadJob?.cancel()
         assetLoadJob = scope.launch {
+            hydrateFromCacheIfNeeded()
             val initialVersions = remoteCatalog.associate { it.id to it.assetVersion }
             preload(remoteCatalog)
             catalogLoadJob?.join()
@@ -116,20 +121,26 @@ class ProfileBackgroundRepository @Inject constructor(
         catalogLoadJob = null
         assetLoadJob?.cancel()
         assetLoadJob = null
+        cachedFileById.clear()
         remoteCatalog = emptyList()
         _catalog.value = emptyList()
     }
 
-    private fun hydrateFromCacheIfNeeded() {
+    private suspend fun hydrateFromCacheIfNeeded() {
         if (cacheHydrated) return
-        cacheHydrated = true
-        val payload = memberCatalogStorage.loadProfileBackgroundCatalogPayload().orEmpty().trim()
-        if (payload.isEmpty()) return
-        val stored = runCatching {
-            json.decodeFromString<StoredProfileBackgroundCatalogPayload>(payload)
-        }.getOrNull() ?: return
-        remoteCatalog = stored.items
-        publishMetadata(stored.items)
+        withContext(Dispatchers.IO) {
+            hydrationMutex.withLock {
+                if (cacheHydrated) return@withLock
+                cacheHydrated = true
+                val payload = memberCatalogStorage.loadProfileBackgroundCatalogPayload().orEmpty().trim()
+                if (payload.isEmpty()) return@withLock
+                val stored = runCatching {
+                    json.decodeFromString<StoredProfileBackgroundCatalogPayload>(payload)
+                }.getOrNull() ?: return@withLock
+                remoteCatalog = stored.items
+                publishMetadata(stored.items)
+            }
+        }
     }
 
     private fun publishMetadata(items: List<SupabaseProfileBackgroundCatalogItem>) {
@@ -158,13 +169,15 @@ class ProfileBackgroundRepository @Inject constructor(
 
     private fun loadUnindexedCachedSelection(id: String) {
         val prefix = "$id-v"
-        val imageFile = context.cacheDir.resolve("member_profile_backgrounds").listFiles()
-            ?.filter { file ->
-                file.isFile && file.length() > 0L && file.name.startsWith(prefix) && file.name.endsWith(".png")
-            }
-            ?.maxByOrNull { file ->
-                file.name.removePrefix(prefix).removeSuffix(".png").toIntOrNull() ?: Int.MIN_VALUE
-            }
+        val imageFile = cachedFileById[id]?.takeIf { it.isFile && it.length() > 0L }
+            ?: context.cacheDir.resolve("member_profile_backgrounds").listFiles()
+                ?.filter { file ->
+                    file.isFile && file.length() > 0L && file.name.startsWith(prefix) && file.name.endsWith(".png")
+                }
+                ?.maxByOrNull { file ->
+                    file.name.removePrefix(prefix).removeSuffix(".png").toIntOrNull() ?: Int.MIN_VALUE
+                }
+                ?.also { cachedFileById[id] = it }
             ?: return
         val version = imageFile.name.removePrefix(prefix).removeSuffix(".png").toIntOrNull() ?: return
         _catalog.update { catalog ->
@@ -183,7 +196,13 @@ class ProfileBackgroundRepository @Inject constructor(
 
     private suspend fun preload(items: List<SupabaseProfileBackgroundCatalogItem>) {
         coroutineScope {
-            items.map { item -> launch { loadAndPublish(item) } }.joinAll()
+            items.map { item ->
+                launch {
+                    downloadSemaphore.withPermit {
+                        loadAndPublish(item)
+                    }
+                }
+            }.joinAll()
         }
     }
 
@@ -212,7 +231,10 @@ class ProfileBackgroundRepository @Inject constructor(
 
     private suspend fun cacheImage(item: SupabaseProfileBackgroundCatalogItem): File = withContext(Dispatchers.IO) {
         val imageFile = profileBackgroundFile(item)
-        if (imageFile.isFile && imageFile.length() > 0L) return@withContext imageFile
+        if (imageFile.isFile && imageFile.length() > 0L) {
+            cachedFileById[item.id] = imageFile
+            return@withContext imageFile
+        }
 
         val directory = imageFile.parentFile ?: return@withContext imageFile
         directory.mkdirs()
@@ -223,11 +245,13 @@ class ProfileBackgroundRepository @Inject constructor(
             temporaryFile.copyTo(imageFile, overwrite = true)
             temporaryFile.delete()
         }
+        cachedFileById[item.id] = imageFile
         imageFile
     }
 
     private fun cachedImageFile(item: SupabaseProfileBackgroundCatalogItem): File? =
         profileBackgroundFile(item).takeIf { it.isFile && it.length() > 0L }
+            ?.also { cachedFileById[item.id] = it }
 
     private fun profileBackgroundFile(item: SupabaseProfileBackgroundCatalogItem): File =
         context.cacheDir.resolve("member_profile_backgrounds/${item.id}-v${item.assetVersion}.png")

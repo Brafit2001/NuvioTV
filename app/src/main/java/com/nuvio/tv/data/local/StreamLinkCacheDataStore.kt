@@ -1,5 +1,6 @@
 package com.nuvio.tv.data.local
 
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -39,6 +40,9 @@ class StreamLinkCacheDataStore @Inject constructor(
 ) {
     companion object {
         private const val FEATURE = "stream_link_cache"
+        private const val KEY_PREFIX = "stream_link_"
+        private const val MAX_CACHED_ENTRIES = 100
+        private const val MAX_ENTRY_AGE_MS = 168L * 60L * 60L * 1000L // 7 days (matches max configurable cache hours)
     }
 
     private fun store(profileId: Int = profileManager.activeProfileId.value) =
@@ -64,10 +68,11 @@ class StreamLinkCacheDataStore @Inject constructor(
         addonLogo: String? = null,
         streamDescription: String? = null
     ) {
+        val nowMs = System.currentTimeMillis()
         val payload = JSONObject().apply {
             put("url", url)
             put("streamName", streamName)
-            put("cachedAtMs", System.currentTimeMillis())
+            put("cachedAtMs", nowMs)
             put("headers", JSONObject(headers ?: emptyMap<String, String>()))
             put("filename", filename)
             put("videoHash", videoHash)
@@ -87,6 +92,7 @@ class StreamLinkCacheDataStore @Inject constructor(
 
         store().edit { prefs ->
             prefs[cachePrefKey(contentKey)] = payload
+            pruneEntries(prefs, nowMs)
         }
     }
 
@@ -154,10 +160,33 @@ class StreamLinkCacheDataStore @Inject constructor(
         return parsed
     }
 
+    private fun pruneEntries(prefs: MutablePreferences, nowMs: Long) {
+        val surviving = mutableListOf<Pair<Preferences.Key<*>, Long>>()
+        prefs.asMap().forEach { (key, value) ->
+            if (!key.name.startsWith(KEY_PREFIX)) return@forEach
+            val raw = value as? String
+            val cachedAtMs = raw?.let {
+                runCatching { JSONObject(it).optLong("cachedAtMs", 0L) }.getOrDefault(0L)
+            } ?: 0L
+            if (cachedAtMs <= 0L || nowMs - cachedAtMs > MAX_ENTRY_AGE_MS) {
+                prefs.remove(key)
+            } else {
+                surviving += key to cachedAtMs
+            }
+        }
+        if (surviving.size > MAX_CACHED_ENTRIES) {
+            surviving.sortBy { it.second }
+            val excess = surviving.size - MAX_CACHED_ENTRIES
+            for (i in 0 until excess) {
+                prefs.remove(surviving[i].first)
+            }
+        }
+    }
+
     private fun cachePrefKey(contentKey: String): Preferences.Key<String> {
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(contentKey.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
-        return stringPreferencesKey("stream_link_$digest")
+        return stringPreferencesKey("$KEY_PREFIX$digest")
     }
 }

@@ -2,6 +2,7 @@ package com.nuvio.tv.core.streams
 
 import com.nuvio.tv.domain.model.Stream
 import com.nuvio.tv.domain.model.StreamBadge
+import java.util.concurrent.ConcurrentHashMap
 import java.util.regex.Pattern
 import java.util.regex.Matcher
 import kotlinx.serialization.EncodeDefault
@@ -315,7 +316,7 @@ internal object StreamBadgeMatcher {
     fun matchedBadgesPooled(
         stream: Stream,
         filters: List<CompiledStreamBadgeFilter>,
-        pool: HashMap<String, StreamBadge>
+        pool: ConcurrentHashMap<String, StreamBadge>
     ): List<StreamBadge> {
         if (filters.isEmpty()) return emptyList()
         val candidates = badgeMatchCandidates(stream)
@@ -328,7 +329,7 @@ internal object StreamBadgeMatcher {
         filters.forEach { filter ->
             if (matchesAnyCandidateReusable(filter, candidates)) {
                 val key = filter.badge.dedupeKey()
-                val pooled = pool.getOrPut(key) { filter.badge }
+                val pooled = pool.putIfAbsent(key, filter.badge) ?: filter.badge
                 when {
                     firstMatch == null && matched == null -> {
                         firstMatch = pooled

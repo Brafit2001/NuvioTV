@@ -483,17 +483,23 @@ internal fun PlayerRuntimeController.startProgressUpdates() {
                 )
                 // Update torrent rebuffer progress from ExoPlayer's buffer state
                 if (isTorrentStream && _uiState.value.isBuffering && hasRenderedFirstFrame) {
+                    torrentService.setSteadyPlayback(false)
                     val bufferedAheadMs = (player.bufferedPosition - pos).coerceAtLeast(0)
                     val bufferedSec = bufferedAheadMs / 1000f
                     val statsHidden = _uiState.value.hideTorrentStats
+                    val liveTorrent = torrentService.state.value as? com.nuvio.tv.core.torrent.TorrentState.Streaming
+                    val currentTorrentStats = _torrentStats.value
+                    val downloadSpeed = liveTorrent?.downloadSpeed ?: currentTorrentStats.downloadSpeed
+                    val seeds = liveTorrent?.seeds ?: currentTorrentStats.seeds
+                    val peers = liveTorrent?.peers ?: currentTorrentStats.peers
                     val message = if (statsHidden) {
                         null
                     } else {
-                        val speed = formatTorrentSpeed(context, _uiState.value.torrentDownloadSpeed)
+                        val speed = formatTorrentSpeed(context, downloadSpeed)
                         val peerInfo = context.getString(
                             R.string.player_torrent_peer_info,
-                            _uiState.value.torrentSeeds,
-                            _uiState.value.torrentPeers
+                            seeds,
+                            peers
                         )
                         val bufLabel = String.format("%.0fs", bufferedSec)
                         context.getString(
@@ -504,12 +510,17 @@ internal fun PlayerRuntimeController.startProgressUpdates() {
                         )
                     }
                     val progress = (bufferedSec / 10f).coerceIn(0f, 1f)
-                    _uiState.update {
+                    _torrentStats.update {
                         it.copy(
-                            torrentBufferingMessage = message,
-                            torrentBufferingProgress = progress
+                            downloadSpeed = downloadSpeed,
+                            seeds = seeds,
+                            peers = peers,
+                            bufferingMessage = message,
+                            bufferingProgress = progress
                         )
                     }
+                } else if (isTorrentStream && hasRenderedFirstFrame) {
+                    torrentService.setSteadyPlayback(true)
                 }
                 recomputeChapterSkipIntervalsIfNeeded()
                 updateActiveSkipInterval(pos)
@@ -968,12 +979,15 @@ internal fun PlayerRuntimeController.saveWatchProgressInternal(position: Long, d
     val parentContentId = contentId?.takeIf { it.isNotEmpty() } ?: return
     val parentContentType = contentType?.takeIf { it.isNotEmpty() } ?: return
 
-    if (position < 1000) return
+    if (position < 1000 || movieAudio != null) return
 
     val fallbackPercent = if (duration <= 0L) 5f else null
 
     val progress = currentWatchProgress(parentContentId, parentContentType, position, duration, System.currentTimeMillis())
         .copy(progressPercent = fallbackPercent)
+    val state = _uiState.value
+    val activeAudio = state.serverAudioTracks.ifEmpty { state.audioTracks }.firstOrNull { it.isSelected }
+    val resumeAudio = activeAudio?.let { progress.videoId to it.audioLanguage() }
 
     scope.launch(kotlinx.coroutines.NonCancellable) {
         try {
@@ -1005,6 +1019,10 @@ internal fun PlayerRuntimeController.saveWatchProgressInternal(position: Long, d
                     profileId = profileId,
                     syncRemote = syncRemote
                 )
+                if (resumeAudio != null && lastSavedAudio != resumeAudio) {
+                    trackPreferenceDataStore.saveResumeAudio(profileId, resumeAudio.first, resumeAudio.second)
+                    lastSavedAudio = resumeAudio
+                }
                 runCatching { tvRecommendationManager.updateSingleWatchNextProgram(normalizedProgress) }
             }
         } catch (error: IOException) {
@@ -1427,6 +1445,7 @@ fun PlayerRuntimeController.onEvent(
     }
     when (event) {
         PlayerEvent.OnPlayPause -> {
+            if (movieAudio != null) return
             if (isPartyControlLocked) {
                 toggleOwnPlayback()
                 return
@@ -1572,6 +1591,7 @@ fun PlayerRuntimeController.onEvent(
             seekToChapter(chapter.startMs)
         }
         is PlayerEvent.OnSelectAudioTrack -> {
+            clearMovieAudio()
             logSwitchTrace(
                 stage = "event-select-audio",
                 message = "index=${event.index}"
@@ -1895,6 +1915,7 @@ fun PlayerRuntimeController.onEvent(
             filterEpisodeStreamsByAddon(event.addonName)
         }
         is PlayerEvent.OnEpisodeStreamSelected -> {
+            clearMovieAudio()
             switchToEpisodeStream(event.stream)
         }
         PlayerEvent.OnShowSourcesPanel -> {
@@ -1916,6 +1937,7 @@ fun PlayerRuntimeController.onEvent(
             filterSourceStreamsByAddon(event.addonName)
         }
         is PlayerEvent.OnSourceStreamSelected -> {
+            clearMovieAudio()
             switchToSourceStream(event.stream)
         }
         PlayerEvent.OnDismissTransientOverlay -> {
@@ -1988,7 +2010,22 @@ fun PlayerRuntimeController.onEvent(
             _uiState.update { it.copy(showParentalGuide = false) }
         }
         PlayerEvent.OnToggleTorrentStats -> {
-            _uiState.update { it.copy(showTorrentStats = !it.showTorrentStats) }
+            val nextShow = !_uiState.value.showTorrentStats
+            _uiState.update { it.copy(showTorrentStats = nextShow) }
+            if (nextShow && !_uiState.value.hideTorrentStats) {
+                (torrentService.state.value as? com.nuvio.tv.core.torrent.TorrentState.Streaming)?.let { current ->
+                    _torrentStats.update {
+                        it.copy(
+                            downloadSpeed = current.downloadSpeed,
+                            uploadSpeed = current.uploadSpeed,
+                            peers = current.peers,
+                            seeds = current.seeds,
+                            bufferProgress = current.bufferProgress,
+                            totalProgress = current.totalProgress
+                        )
+                    }
+                }
+            }
         }
         is PlayerEvent.OnShowDisplayModeInfo -> {
             _uiState.update {

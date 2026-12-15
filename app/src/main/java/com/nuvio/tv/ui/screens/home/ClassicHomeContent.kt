@@ -94,6 +94,7 @@ fun ClassicHomeContent(
     trailerPreviewUrls: Map<String, String>,
     trailerPreviewAudioUrls: Map<String, String>,
     onNavigateToDetail: (String, String, String) -> Unit,
+    onCatalogClick: (String, String, String) -> Unit = onNavigateToDetail,
     onContinueWatchingClick: (ContinueWatchingItem) -> Unit,
     onContinueWatchingStartFromBeginning: (ContinueWatchingItem) -> Unit = {},
     onContinueWatchingPlayManually: (ContinueWatchingItem) -> Unit = {},
@@ -241,26 +242,32 @@ fun ClassicHomeContent(
     val activeRowKeyState = remember { mutableStateOf<String?>(null) }
     val cwPendingScrollToStart = remember { mutableIntStateOf(0) }
     val upcomingPendingScrollToStart = remember { mutableIntStateOf(0) }
-    BackHandler(enabled = contentHasFocus.value && run {
-        val rowKey = activeRowKeyState.value ?: return@run false
-        val isCwRow = rowKey == "continue_watching" || rowKey == "upcoming_section"
-        val itemIndex = if (isCwRow) cwFocusedIndex.intValue else (rowFocusedItemIndex[rowKey] ?: 0)
-        itemIndex > 0
-    }) {
-        val rowKey = activeRowKeyState.value ?: return@BackHandler
-        val isCw = rowKey == "continue_watching"
-        val isUpcoming = rowKey == "upcoming_section"
-        if (isCw || isUpcoming) {
-            cwFocusedIndex.intValue = 0
-            currentFocusSnapshot.itemIndex = 0
-            if (isCw) cwPendingScrollToStart.intValue++ else upcomingPendingScrollToStart.intValue++
-        } else {
-            val listState = rowStates[rowKey]
-            rowFocusedItemIndex[rowKey] = 0
-            currentFocusSnapshot.itemIndex = 0
-            scope.launch {
-                listState?.scrollToItem(0, 0)
-                rowFocusRequesters[rowKey]?.let { runCatching { it.requestFocus() } }
+    val shouldInterceptBack = remember {
+        derivedStateOf {
+            if (!contentHasFocus.value) return@derivedStateOf false
+            val rowKey = activeRowKeyState.value ?: return@derivedStateOf false
+            val isCwRow = rowKey == "continue_watching" || rowKey == "upcoming_section"
+            val itemIndex = if (isCwRow) cwFocusedIndex.intValue else (rowFocusedItemIndex[rowKey] ?: 0)
+            itemIndex > 0
+        }
+    }
+    ClassicIsolatedReadScope {
+        BackHandler(enabled = shouldInterceptBack.value) {
+            val rowKey = activeRowKeyState.value ?: return@BackHandler
+            val isCw = rowKey == "continue_watching"
+            val isUpcoming = rowKey == "upcoming_section"
+            if (isCw || isUpcoming) {
+                cwFocusedIndex.intValue = 0
+                currentFocusSnapshot.itemIndex = 0
+                if (isCw) cwPendingScrollToStart.intValue++ else upcomingPendingScrollToStart.intValue++
+            } else {
+                val listState = rowStates[rowKey]
+                rowFocusedItemIndex[rowKey] = 0
+                currentFocusSnapshot.itemIndex = 0
+                scope.launch {
+                    listState?.scrollToItem(0, 0)
+                    rowFocusRequesters[rowKey]?.let { runCatching { it.requestFocus() } }
+                }
             }
         }
     }
@@ -361,8 +368,8 @@ fun ClassicHomeContent(
         .apply { value = trailerPreviewUrls }
     val stableTrailerPreviewAudioUrls = remember { androidx.compose.runtime.mutableStateOf(trailerPreviewAudioUrls) }
         .apply { value = trailerPreviewAudioUrls }
-    var focusedArtwork by remember { mutableStateOf<ClassicFocusArtwork?>(null) }
-    var activeHeroItem by remember(uiState.heroItems.firstOrNull()?.id) {
+    val focusedArtwork = remember { mutableStateOf<ClassicFocusArtwork?>(null) }
+    val activeHeroItem = remember(uiState.heroItems.firstOrNull()?.id) {
         mutableStateOf(uiState.heroItems.firstOrNull())
     }
     val savedHeroIndex = rememberSaveable { mutableIntStateOf(0) }
@@ -370,24 +377,28 @@ fun ClassicHomeContent(
     val latestOnRequestTrailerPreview by rememberUpdatedState(onRequestTrailerPreview)
 
     // Track focused catalog item for trailer preview requests (mirrors ModernHomeContent behavior).
-    var focusedCatalogItem by remember { mutableStateOf<MetaPreview?>(null) }
-    if (uiState.focusedPosterBackdropTrailerEnabled) {
-        LaunchedEffect(focusedCatalogItem) {
-            val item = focusedCatalogItem ?: return@LaunchedEffect
-            if (trailerPreviewUrls.containsKey(item.id)) return@LaunchedEffect
-            delay(150)
-            if (focusedCatalogItem?.id != item.id) return@LaunchedEffect
-            latestOnRequestTrailerPreview(item)
+    // Isolated in its own scope so focus changes never recompose ClassicHomeContent.
+    val focusedCatalogItem = remember { mutableStateOf<MetaPreview?>(null) }
+    ClassicIsolatedReadScope {
+        if (uiState.focusedPosterBackdropTrailerEnabled) {
+            val focusedItem = focusedCatalogItem.value
+            LaunchedEffect(focusedItem) {
+                val item = focusedItem ?: return@LaunchedEffect
+                if (stableTrailerPreviewUrls.value.containsKey(item.id)) return@LaunchedEffect
+                delay(150)
+                if (focusedCatalogItem.value?.id != item.id) return@LaunchedEffect
+                latestOnRequestTrailerPreview(item)
+            }
         }
     }
 
     val handleMetaFocus: (MetaPreview) -> Unit = remember(uiState.classicFocusGradientEnabled, uiState.focusedPosterBackdropExpandEnabled, uiState.focusedPosterBackdropTrailerEnabled, globalLandscape) {
         { item ->
             if (uiState.classicFocusGradientEnabled) {
-                focusedArtwork = item.toClassicFocusArtwork(uiState.focusedPosterBackdropExpandEnabled, useLandscape = globalLandscape)
+                focusedArtwork.value = item.toClassicFocusArtwork(uiState.focusedPosterBackdropExpandEnabled, useLandscape = globalLandscape)
             }
             if (uiState.focusedPosterBackdropTrailerEnabled) {
-                focusedCatalogItem = item
+                focusedCatalogItem.value = item
             }
             latestOnItemFocus(item)
         }
@@ -400,7 +411,7 @@ fun ClassicHomeContent(
             currentFocusSnapshot.rowKey = "hero_carousel"
             activeRowKeyState.value = null
             if (uiState.classicFocusGradientEnabled) {
-                focusedArtwork = null
+                focusedArtwork.value = null
             }
             latestOnItemFocus(item)
         }
@@ -408,7 +419,7 @@ fun ClassicHomeContent(
 
     LaunchedEffect(uiState.classicFocusGradientEnabled) {
         if (!uiState.classicFocusGradientEnabled) {
-            focusedArtwork = null
+            focusedArtwork.value = null
         }
     }
 
@@ -493,21 +504,23 @@ fun ClassicHomeContent(
             .background(backgroundColor)
     ) {
     if (heroVisible) {
-        activeHeroItem?.let { item ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .drawWithContent {
-                        if (immersiveBackdropVisible.value) {
-                            drawContent()
+        ClassicIsolatedReadScope {
+            activeHeroItem.value?.let { item ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .drawWithContent {
+                            if (immersiveBackdropVisible.value) {
+                                drawContent()
+                            }
                         }
-                    }
-            ) {
-                HeroCarouselBackdrop(
-                    item = item,
-                    fullPage = true,
-                    modifier = Modifier.fillMaxSize()
-                )
+                ) {
+                    HeroCarouselBackdrop(
+                        item = item,
+                        fullPage = true,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
         }
     }
@@ -522,12 +535,58 @@ fun ClassicHomeContent(
             }
     )
     ClassicFocusGradientBackdrop(
-        artworkProvider = { focusedArtwork },
+        artworkProvider = { focusedArtwork.value },
         enabled = uiState.classicFocusGradientEnabled,
         visibleProvider = { catalogFocusBackdropVisible.value },
         updatesPausedProvider = { isVerticalScrollingState.value },
         modifier = Modifier.fillMaxSize()
     )
+    val uniqueVisibleRowKeys = remember(visibleHomeRows) {
+        val seen = HashMap<String, Int>(visibleHomeRows.size)
+        visibleHomeRows.map { item ->
+            val base = when (item) {
+                is HomeRow.Catalog -> item.row.stableKey()
+                is HomeRow.CollectionRow -> "collection_${item.collection.id}"
+                is HomeRow.PlaceholderCatalog -> item.stableCatalogKey
+            }
+            val count = seen[base] ?: 0
+            seen[base] = count + 1
+            if (count == 0) base else "${base}#dup$count"
+        }
+    }
+    val cwDetailsClick = remember(onNavigateToDetail) {
+        { item: ContinueWatchingItem ->
+            onNavigateToDetail(
+                when (item) {
+                    is ContinueWatchingItem.InProgress -> item.progress.contentId
+                    is ContinueWatchingItem.NextUp -> item.info.contentId
+                },
+                when (item) {
+                    is ContinueWatchingItem.InProgress -> item.progress.contentType
+                    is ContinueWatchingItem.NextUp -> item.info.contentType
+                },
+                ""
+            )
+        }
+    }
+    val cwRemoveItem = remember(onRemoveContinueWatching) {
+        { item: ContinueWatchingItem ->
+            val contentId = when (item) {
+                is ContinueWatchingItem.InProgress -> item.progress.contentId
+                is ContinueWatchingItem.NextUp -> item.info.contentId
+            }
+            val season = when (item) {
+                is ContinueWatchingItem.InProgress -> item.progress.season
+                is ContinueWatchingItem.NextUp -> item.info.seedSeason
+            }
+            val episode = when (item) {
+                is ContinueWatchingItem.InProgress -> item.progress.episode
+                is ContinueWatchingItem.NextUp -> item.info.seedEpisode
+            }
+            val isNextUp = item is ContinueWatchingItem.NextUp
+            onRemoveContinueWatching(contentId, season, episode, isNextUp)
+        }
+    }
     LazyColumn(
         state = columnListState,
         modifier = Modifier
@@ -571,10 +630,7 @@ fun ClassicHomeContent(
                         k == null -> null
                         k == "hero_carousel" -> heroFocusRequester
                         rowFocusRequesters.containsKey(k) -> rowFocusRequesters[k]
-                        else -> {
-                            val baseKey = k.substringBeforeLast('_')
-                            rowFocusRequesters[baseKey]
-                        }
+                        else -> rowFocusRequesters[k.substringBefore("#dup")]
                     }
                     val requester = if (target == null) null
                     else requesterForKey(target.key as? String)
@@ -606,7 +662,7 @@ fun ClassicHomeContent(
                     mdbListRatingOrder = uiState.mdbListRatingOrder,
                     descriptionAutoScrollEnabled = uiState.heroDescriptionAutoScrollEnabled,
                     onActiveItemChanged = { item ->
-                        activeHeroItem = item
+                        activeHeroItem.value = item
                         val idx = uiState.heroItems.indexOfFirst { it.id == item.id }
                         if (idx >= 0) savedHeroIndex.intValue = idx
                     },
@@ -614,7 +670,7 @@ fun ClassicHomeContent(
                     onItemFocus = handleHeroFocus,
                     initialActiveIndex = savedHeroIndex.intValue,
                     onItemClick = { item ->
-                        onNavigateToDetail(
+                        onCatalogClick(
                             item.id,
                             item.apiType,
                             ""
@@ -643,57 +699,30 @@ fun ClassicHomeContent(
                             com.nuvio.tv.core.poster.patternForScreen(uiState.customPosterUrlPattern, com.nuvio.tv.core.poster.CustomPosterScreen.CONTINUE_WATCHING, uiState.customPosterEnabledScreens)
                         )
                     },
-                    onItemClick = { item ->
-                        onContinueWatchingClick(item)
-                    },
+                    onItemClick = onContinueWatchingClick,
                     onStartFromBeginning = onContinueWatchingStartFromBeginning,
                     showManualPlayOption = showContinueWatchingManualPlayOption,
                     onPlayManually = onContinueWatchingPlayManually,
-                    onDetailsClick = { item ->
-                        onNavigateToDetail(
-                            when (item) {
-                                is ContinueWatchingItem.InProgress -> item.progress.contentId
-                                is ContinueWatchingItem.NextUp -> item.info.contentId
-                            },
-                            when (item) {
-                                is ContinueWatchingItem.InProgress -> item.progress.contentType
-                                is ContinueWatchingItem.NextUp -> item.info.contentType
-                            },
-                            ""
-                        )
-                    },
+                    onDetailsClick = cwDetailsClick,
                     onMarkWatched = onMarkContinueWatchingWatched,
-                    onRemoveItem = { item ->
-                        val contentId = when (item) {
-                            is ContinueWatchingItem.InProgress -> item.progress.contentId
-                            is ContinueWatchingItem.NextUp -> item.info.contentId
-                        }
-                        val season = when (item) {
-                            is ContinueWatchingItem.InProgress -> item.progress.season
-                            is ContinueWatchingItem.NextUp -> item.info.seedSeason
-                        }
-                        val episode = when (item) {
-                            is ContinueWatchingItem.InProgress -> item.progress.episode
-                            is ContinueWatchingItem.NextUp -> item.info.seedEpisode
-                        }
-                        val isNextUp = item is ContinueWatchingItem.NextUp
-                        onRemoveContinueWatching(contentId, season, episode, isNextUp)
-                    },
+                    onRemoveItem = cwRemoveItem,
                     focusedItemIndex = when {
                         focusState.hasSavedFocus && focusState.focusedRowIndex == -1 -> focusState.focusedItemIndex
                         shouldRequestInitialFocus && !heroVisible -> 0
                         else -> -1
                     },
-                    onItemFocused = { itemIndex ->
-                        currentFocusSnapshot.rowIndex = -1
-                        currentFocusSnapshot.itemIndex = itemIndex
-                        currentFocusSnapshot.rowKey = "continue_watching"
-                        activeRowKeyState.value = "continue_watching"
-                        cwFocusedIndex.intValue = itemIndex
-                        onFocusedRowKeyChanged(null)
-                        if (uiState.classicFocusGradientEnabled) {
-                            focusedArtwork = uiState.continueWatchingItems.getOrNull(itemIndex)
-                                ?.toClassicFocusArtwork(uiState.focusedPosterBackdropExpandEnabled)
+                    onItemFocused = remember(uiState.classicFocusGradientEnabled, uiState.continueWatchingItems, uiState.focusedPosterBackdropExpandEnabled, onFocusedRowKeyChanged) {
+                        { itemIndex ->
+                            currentFocusSnapshot.rowIndex = -1
+                            currentFocusSnapshot.itemIndex = itemIndex
+                            currentFocusSnapshot.rowKey = "continue_watching"
+                            activeRowKeyState.value = "continue_watching"
+                            cwFocusedIndex.intValue = itemIndex
+                            onFocusedRowKeyChanged(null)
+                            if (uiState.classicFocusGradientEnabled) {
+                                focusedArtwork.value = uiState.continueWatchingItems.getOrNull(itemIndex)
+                                    ?.toClassicFocusArtwork(uiState.focusedPosterBackdropExpandEnabled)
+                            }
                         }
                     },
                     blurUnwatchedEpisodes = uiState.blurUnwatchedEpisodes,
@@ -731,57 +760,30 @@ fun ClassicHomeContent(
                         )
                     },
                     title = stringResource(R.string.upcoming_section_title),
-                    onItemClick = { item ->
-                        onContinueWatchingClick(item)
-                    },
+                    onItemClick = onContinueWatchingClick,
                     onStartFromBeginning = onContinueWatchingStartFromBeginning,
                     showManualPlayOption = showContinueWatchingManualPlayOption,
                     onPlayManually = onContinueWatchingPlayManually,
-                    onDetailsClick = { item ->
-                        onNavigateToDetail(
-                            when (item) {
-                                is ContinueWatchingItem.InProgress -> item.progress.contentId
-                                is ContinueWatchingItem.NextUp -> item.info.contentId
-                            },
-                            when (item) {
-                                is ContinueWatchingItem.InProgress -> item.progress.contentType
-                                is ContinueWatchingItem.NextUp -> item.info.contentType
-                            },
-                            ""
-                        )
-                    },
+                    onDetailsClick = cwDetailsClick,
                     onMarkWatched = onMarkContinueWatchingWatched,
-                    onRemoveItem = { item ->
-                        val contentId = when (item) {
-                            is ContinueWatchingItem.InProgress -> item.progress.contentId
-                            is ContinueWatchingItem.NextUp -> item.info.contentId
-                        }
-                        val season = when (item) {
-                            is ContinueWatchingItem.InProgress -> item.progress.season
-                            is ContinueWatchingItem.NextUp -> item.info.seedSeason
-                        }
-                        val episode = when (item) {
-                            is ContinueWatchingItem.InProgress -> item.progress.episode
-                            is ContinueWatchingItem.NextUp -> item.info.seedEpisode
-                        }
-                        val isNextUp = item is ContinueWatchingItem.NextUp
-                        onRemoveContinueWatching(contentId, season, episode, isNextUp)
-                    },
+                    onRemoveItem = cwRemoveItem,
                     blurUnwatchedEpisodes = uiState.blurUnwatchedEpisodes,
                     useEpisodeThumbnails = uiState.useEpisodeThumbnailsInCw,
                     focusRequesters = upcomingItemFocusRequesters,
                     rowFocusRequester = upcomingRowFocusRequester,
                     lastFocusedIndexState = lastFocusedUpcomingIndex,
-                    onItemFocused = { itemIndex ->
-                        currentFocusSnapshot.rowIndex = -1
-                        currentFocusSnapshot.itemIndex = itemIndex
-                        currentFocusSnapshot.rowKey = "upcoming_section"
-                        activeRowKeyState.value = "upcoming_section"
-                        cwFocusedIndex.intValue = itemIndex
-                        onFocusedRowKeyChanged(null)
-                        if (uiState.classicFocusGradientEnabled) {
-                            focusedArtwork = uiState.upcomingItems.getOrNull(itemIndex)
-                                ?.toClassicFocusArtwork(uiState.focusedPosterBackdropExpandEnabled)
+                    onItemFocused = remember(uiState.classicFocusGradientEnabled, uiState.upcomingItems, uiState.focusedPosterBackdropExpandEnabled, onFocusedRowKeyChanged) {
+                        { itemIndex ->
+                            currentFocusSnapshot.rowIndex = -1
+                            currentFocusSnapshot.itemIndex = itemIndex
+                            currentFocusSnapshot.rowKey = "upcoming_section"
+                            activeRowKeyState.value = "upcoming_section"
+                            cwFocusedIndex.intValue = itemIndex
+                            onFocusedRowKeyChanged(null)
+                            if (uiState.classicFocusGradientEnabled) {
+                                focusedArtwork.value = uiState.upcomingItems.getOrNull(itemIndex)
+                                    ?.toClassicFocusArtwork(uiState.focusedPosterBackdropExpandEnabled)
+                            }
                         }
                     },
                     cardWidth = classicContinueWatchingCardWidth,
@@ -796,16 +798,7 @@ fun ClassicHomeContent(
 
         itemsIndexed(
             items = visibleHomeRows,
-            key = { index, item ->
-                when (item) {
-                    is HomeRow.Catalog -> {
-                        val r = item.row
-                        "${r.stableKey()}_$index"
-                    }
-                    is HomeRow.CollectionRow -> "collection_${item.collection.id}"
-                    is HomeRow.PlaceholderCatalog -> "${item.stableCatalogKey}_$index"
-                }
-            },
+            key = { index, _ -> uniqueVisibleRowKeys[index] },
             contentType = { _, item ->
                 when (item) {
                     is HomeRow.Catalog -> "catalog_row"
@@ -866,30 +859,32 @@ fun ClassicHomeContent(
                         isItemWatched = isCatalogItemWatched,
                         onItemLongPress = onCatalogItemLongPress,
                         seeAllLabel = catalogSeeAllLabel,
-                        onItemClick = { id, type, addonBaseUrl ->
-                            onNavigateToDetail(id, type, addonBaseUrl)
-                        },
-                        onSeeAll = {
-                            onNavigateToCatalogSeeAll(
-                                catalogRow.catalogId,
-                                catalogRow.addonId,
-                                catalogRow.apiType
-                            )
+                        onItemClick = onCatalogClick,
+                        onSeeAll = remember(catalogRow.catalogId, catalogRow.addonId, catalogRow.apiType, onNavigateToCatalogSeeAll) {
+                            {
+                                onNavigateToCatalogSeeAll(
+                                    catalogRow.catalogId,
+                                    catalogRow.addonId,
+                                    catalogRow.apiType
+                                )
+                            }
                         },
                         rowFocusRequester = rowFocusRequester,
                         listState = listState,
                         enableRowFocusRestorer = true,
                         focusedItemIndex = focusedItemIndex,
                         restorerFocusedIndex = rowFocusedItemIndex[catalogKey] ?: focusedItemIndex,
-                        onItemFocused = { itemIndex ->
-                            if (!shouldRestoreFocus || itemIndex == focusedItemIndex) {
-                                if (restoringFocus) restoringFocus = false
-                                currentFocusSnapshot.rowIndex = index
-                                currentFocusSnapshot.itemIndex = itemIndex
-                                currentFocusSnapshot.rowKey = catalogKey
-                                activeRowKeyState.value = catalogKey
-                                onFocusedRowKeyChanged(catalogKey)
-                                rowFocusedItemIndex[catalogKey] = itemIndex
+                        onItemFocused = remember(catalogKey, index, shouldRestoreFocus, focusedItemIndex, onFocusedRowKeyChanged) {
+                            { itemIndex ->
+                                if (!shouldRestoreFocus || itemIndex == focusedItemIndex) {
+                                    if (restoringFocus) restoringFocus = false
+                                    currentFocusSnapshot.rowIndex = index
+                                    currentFocusSnapshot.itemIndex = itemIndex
+                                    currentFocusSnapshot.rowKey = catalogKey
+                                    activeRowKeyState.value = catalogKey
+                                    onFocusedRowKeyChanged(catalogKey)
+                                    rowFocusedItemIndex[catalogKey] = itemIndex
+                                }
                             }
                         }
                     )
@@ -918,17 +913,19 @@ fun ClassicHomeContent(
                         posterCardStyle = classicSecondaryPosterCardStyle,
                         focusedItemIndex = collectionFocusedItemIndex,
                         rowFocusRequester = rowFocusRequesters.getOrPut(collectionKey) { FocusRequester() },
-                        onItemFocused = { itemIndex ->
-                            if (restoringFocus) restoringFocus = false
-                            currentFocusSnapshot.rowIndex = index
-                            currentFocusSnapshot.itemIndex = itemIndex
-                            currentFocusSnapshot.rowKey = collectionKey
-                            activeRowKeyState.value = collectionKey
-                            onFocusedRowKeyChanged(null)
-                            rowFocusedItemIndex[collectionKey] = itemIndex
-                            if (uiState.classicFocusGradientEnabled) {
-                                focusedArtwork = homeRow.collection.folders.getOrNull(itemIndex)
-                                    ?.toClassicFocusArtwork(uiState.focusedPosterBackdropExpandEnabled)
+                        onItemFocused = remember(collectionKey, index, homeRow.collection.folders, uiState.classicFocusGradientEnabled, uiState.focusedPosterBackdropExpandEnabled, onFocusedRowKeyChanged) {
+                            { itemIndex ->
+                                if (restoringFocus) restoringFocus = false
+                                currentFocusSnapshot.rowIndex = index
+                                currentFocusSnapshot.itemIndex = itemIndex
+                                currentFocusSnapshot.rowKey = collectionKey
+                                activeRowKeyState.value = collectionKey
+                                onFocusedRowKeyChanged(null)
+                                rowFocusedItemIndex[collectionKey] = itemIndex
+                                if (uiState.classicFocusGradientEnabled) {
+                                    focusedArtwork.value = homeRow.collection.folders.getOrNull(itemIndex)
+                                        ?.toClassicFocusArtwork(uiState.focusedPosterBackdropExpandEnabled)
+                                }
                             }
                         }
                     )
@@ -940,6 +937,11 @@ fun ClassicHomeContent(
     }
     }
     } // CompositionLocalProvider
+}
+
+@Composable
+private fun ClassicIsolatedReadScope(content: @Composable () -> Unit) {
+    content()
 }
 
 internal fun MetaPreview.toClassicFocusArtwork(useBackdrop: Boolean, useLandscape: Boolean = false): ClassicFocusArtwork {

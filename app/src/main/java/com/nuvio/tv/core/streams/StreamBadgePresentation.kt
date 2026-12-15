@@ -7,6 +7,7 @@ import com.nuvio.tv.domain.model.StreamBadge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -19,7 +20,9 @@ class StreamBadgePresentation @Inject constructor(
 
     private val lastRulesFilters = AtomicReference<Pair<StreamBadgeRules, List<CompiledStreamBadgeFilter>>?>()
 
-    private val badgeInstancePool = AtomicReference<HashMap<String, StreamBadge>>(HashMap(64))
+    private val badgeInstancePool = AtomicReference<ConcurrentHashMap<String, StreamBadge>>(ConcurrentHashMap(64))
+
+    suspend fun readRules(): StreamBadgeRules = dataStore.settings.first().rules
 
     suspend fun apply(groups: List<AddonStreams>): List<AddonStreams> {
         return withContext(Dispatchers.Default) {
@@ -31,6 +34,9 @@ class StreamBadgePresentation @Inject constructor(
         withContext(Dispatchers.Default) {
             getBadgeFilters(dataStore.settings.first().rules).isNotEmpty()
         }
+
+    fun hasActiveFilters(rules: StreamBadgeRules): Boolean =
+        getBadgeFilters(rules).isNotEmpty()
 
     fun apply(groups: List<AddonStreams>, rules: StreamBadgeRules): List<AddonStreams> {
         val filters = getBadgeFilters(rules)
@@ -65,7 +71,7 @@ class StreamBadgePresentation @Inject constructor(
         val compiled = StreamBadgeMatcher.compile(normalized)
         // Rebuild the badge instance pool from compiled filters so all
         // matching operations reuse these canonical instances.
-        val newPool = HashMap<String, StreamBadge>(compiled.size * 2)
+        val newPool = ConcurrentHashMap<String, StreamBadge>(compiled.size * 2)
         compiled.forEach { filter ->
             val key = filter.badge.dedupeKey()
             newPool.putIfAbsent(key, filter.badge)
@@ -79,7 +85,7 @@ class StreamBadgePresentation @Inject constructor(
     private fun mergeBadges(
         existing: List<StreamBadge>,
         matched: List<StreamBadge>,
-        pool: HashMap<String, StreamBadge>
+        pool: ConcurrentHashMap<String, StreamBadge>
     ): List<StreamBadge> {
         // Fast path: no existing badges, just return matched (already pooled).
         if (existing.isEmpty()) return matched
@@ -88,7 +94,7 @@ class StreamBadgePresentation @Inject constructor(
         val merged = LinkedHashMap<String, StreamBadge>(capacity)
         existing.forEach { badge ->
             val key = badge.dedupeKey()
-            if (key !in merged) merged[key] = pool.getOrPut(key) { badge }
+            if (key !in merged) merged[key] = pool.putIfAbsent(key, badge) ?: badge
         }
         matched.forEach { badge ->
             val key = badge.dedupeKey()

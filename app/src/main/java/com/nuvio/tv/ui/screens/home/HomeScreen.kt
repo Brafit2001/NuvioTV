@@ -28,6 +28,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -79,6 +82,9 @@ private const val HOME_STABLE_GATE_TIMEOUT_MS = 5_000L
 fun HomeScreen(
     viewModel: HomeViewModel = hiltViewModel(),
     onNavigateToDetail: (String, String, String) -> Unit,
+    onMovieClick: (MetaPreview, String) -> Unit = { movie, addon ->
+        onNavigateToDetail(movie.id, movie.apiType, addon)
+    },
     onContinueWatchingClick: (ContinueWatchingItem) -> Unit = { item ->
         onNavigateToDetail(
             when (item) {
@@ -114,7 +120,6 @@ fun HomeScreen(
     }
     val modernPresentation by viewModel.modernHomePresentation.collectAsStateWithLifecycle()
     val initialCwResolved by viewModel.initialCwResolved.collectAsStateWithLifecycle()
-    val scrollToTopTrigger by viewModel.scrollToTopTrigger.collectAsStateWithLifecycle()
     val effectiveAutoplayEnabled by viewModel.effectiveAutoplayEnabled.collectAsStateWithLifecycle(
         initialValue = false
     )
@@ -159,7 +164,25 @@ fun HomeScreen(
         }
     }
 
-    val onNavigateToDetailStable = remember(onNavigateToDetail) { onNavigateToDetail }
+    val clickScope = rememberCoroutineScope()
+    val onCatalogClick: (String, String, String) -> Unit = remember(
+        viewModel, onMovieClick, onContinueWatchingClick, onNavigateToDetail
+    ) {
+        { id, type, addon ->
+            clickScope.launch {
+                val state = viewModel.uiState.value
+                val resume = state.resumeFromHome(id, type) {
+                    viewModel.watchProgressRepository.getProgress(id).first()
+                }
+                val movie = if (resume == null && type.equals("movie", true)) state.moviePreview(id) else null
+                when {
+                    resume != null -> onContinueWatchingClick(resume)
+                    movie != null -> onMovieClick(movie, addon)
+                    else -> onNavigateToDetail(id, type, addon)
+                }
+            }
+        }
+    }
     val onContinueWatchingClickStable = remember(onContinueWatchingClick) { onContinueWatchingClick }
     val onContinueWatchingStartFromBeginningStable = remember(onContinueWatchingStartFromBeginning) { onContinueWatchingStartFromBeginning }
     val onContinueWatchingPlayManuallyStable = remember(onContinueWatchingPlayManually) { onContinueWatchingPlayManually }
@@ -369,7 +392,8 @@ fun HomeScreen(
                                 viewModel = viewModel,
                                 uiState = uiState,
                                 posterCardStyle = posterCardStyle,
-                                onNavigateToDetail = onNavigateToDetailStable,
+                                onCatalogClick = onCatalogClick,
+                                onNavigateToDetail = onNavigateToDetail,
                                 onContinueWatchingClick = onContinueWatchingClickStable,
                                 onContinueWatchingStartFromBeginning = onContinueWatchingStartFromBeginningStable,
                                 onContinueWatchingPlayManually = onContinueWatchingPlayManuallyStable,
@@ -384,7 +408,8 @@ fun HomeScreen(
                                 viewModel = viewModel,
                                 uiState = uiState,
                                 posterCardStyle = posterCardStyle,
-                                onNavigateToDetail = onNavigateToDetailStable,
+                                onCatalogClick = onCatalogClick,
+                                onNavigateToDetail = onNavigateToDetail,
                                 onContinueWatchingClick = onContinueWatchingClickStable,
                                 onContinueWatchingStartFromBeginning = onContinueWatchingStartFromBeginningStable,
                                 onContinueWatchingPlayManually = onContinueWatchingPlayManuallyStable,
@@ -398,7 +423,8 @@ fun HomeScreen(
                             HomeLayout.MODERN -> ModernHomeRoute(
                                 viewModel = viewModel,
                                 uiState = uiState,
-                                onNavigateToDetail = onNavigateToDetailStable,
+                                onCatalogClick = onCatalogClick,
+                                onNavigateToDetail = onNavigateToDetail,
                                 onContinueWatchingClick = onContinueWatchingClickStable,
                                 onContinueWatchingStartFromBeginning = onContinueWatchingStartFromBeginningStable,
                                 onContinueWatchingPlayManually = onContinueWatchingPlayManuallyStable,
@@ -526,6 +552,7 @@ private fun ClassicHomeRoute(
     uiState: HomeUiState,
     posterCardStyle: PosterCardStyle,
     onNavigateToDetail: (String, String, String) -> Unit,
+    onCatalogClick: (String, String, String) -> Unit,
     onContinueWatchingClick: (ContinueWatchingItem) -> Unit,
     onContinueWatchingStartFromBeginning: (ContinueWatchingItem) -> Unit,
     onContinueWatchingPlayManually: (ContinueWatchingItem) -> Unit,
@@ -545,6 +572,7 @@ private fun ClassicHomeRoute(
         trailerPreviewUrls = viewModel.trailerPreviewUrls,
         trailerPreviewAudioUrls = viewModel.trailerPreviewAudioUrls,
         onNavigateToDetail = onNavigateToDetail,
+        onCatalogClick = onCatalogClick,
         onContinueWatchingClick = onContinueWatchingClick,
         onContinueWatchingStartFromBeginning = onContinueWatchingStartFromBeginning,
         onContinueWatchingPlayManually = onContinueWatchingPlayManually,
@@ -554,21 +582,25 @@ private fun ClassicHomeRoute(
         onMarkContinueWatchingWatched = remember(viewModel) {
             { item -> viewModel.onEvent(HomeEvent.OnMarkContinueWatchingWatched(item)) }
         },
-        onRemoveContinueWatching = { contentId, season, episode, isNextUp ->
-            viewModel.onEvent(HomeEvent.OnRemoveContinueWatching(contentId, season, episode, isNextUp))
+        onRemoveContinueWatching = remember(viewModel) {
+            { contentId, season, episode, isNextUp ->
+                viewModel.onEvent(HomeEvent.OnRemoveContinueWatching(contentId, season, episode, isNextUp))
+            }
         },
         isCatalogItemWatched = isCatalogItemWatched,
         onCatalogItemLongPress = onCatalogItemLongPress,
-        onRequestTrailerPreview = { item ->
-            viewModel.requestTrailerPreview(item)
+        onRequestTrailerPreview = remember(viewModel) {
+            { item -> viewModel.requestTrailerPreview(item) }
         },
-        onItemFocus = { item ->
-            viewModel.onItemFocus(item)
+        onItemFocus = remember(viewModel) {
+            { item -> viewModel.onItemFocus(item) }
         },
-        onSaveFocusState = { vi, vo, rk, ikm, m, ma, ri, ii ->
-            viewModel.saveFocusState(vi, vo, rk, ikm, m, ma, ri, ii)
-            // Authoritative: this is the row that actually held focus when Home went away.
-            viewModel.setLiveFocusedRowKey(rk)
+        onSaveFocusState = remember(viewModel) {
+            { vi, vo, rk, ikm, m, ma, ri, ii ->
+                viewModel.saveFocusState(vi, vo, rk, ikm, m, ma, ri, ii)
+                // Authoritative: this is the row that actually held focus when Home went away.
+                viewModel.setLiveFocusedRowKey(rk)
+            }
         },
         onFocusedRowKeyChanged = remember(viewModel) {
             { key: String? -> viewModel.setLiveFocusedRowKey(key) }
@@ -585,6 +617,7 @@ private fun GridHomeRoute(
     uiState: HomeUiState,
     posterCardStyle: PosterCardStyle,
     onNavigateToDetail: (String, String, String) -> Unit,
+    onCatalogClick: (String, String, String) -> Unit,
     onContinueWatchingClick: (ContinueWatchingItem) -> Unit,
     onContinueWatchingStartFromBeginning: (ContinueWatchingItem) -> Unit,
     onContinueWatchingPlayManually: (ContinueWatchingItem) -> Unit,
@@ -605,6 +638,7 @@ private fun GridHomeRoute(
         gridFocusState = gridFocusState,
         scrollToTopTrigger = scrollToTopTrigger,
         onNavigateToDetail = onNavigateToDetail,
+        onCatalogClick = onCatalogClick,
         onContinueWatchingClick = onContinueWatchingClick,
         onContinueWatchingStartFromBeginning = onContinueWatchingStartFromBeginning,
         onContinueWatchingPlayManually = onContinueWatchingPlayManually,
@@ -639,6 +673,7 @@ private fun ModernHomeRoute(
     viewModel: HomeViewModel,
     uiState: HomeUiState,
     onNavigateToDetail: (String, String, String) -> Unit,
+    onCatalogClick: (String, String, String) -> Unit,
     onContinueWatchingClick: (ContinueWatchingItem) -> Unit,
     onContinueWatchingStartFromBeginning: (ContinueWatchingItem) -> Unit,
     onContinueWatchingPlayManually: (ContinueWatchingItem) -> Unit,
@@ -693,6 +728,7 @@ private fun ModernHomeRoute(
         trailerPreviewUrls = viewModel.trailerPreviewUrls,
         trailerPreviewAudioUrls = viewModel.trailerPreviewAudioUrls,
         onNavigateToDetail = onNavigateToDetail,
+        onCatalogClick = onCatalogClick,
         onContinueWatchingClick = onContinueWatchingClick,
         onContinueWatchingStartFromBeginning = onContinueWatchingStartFromBeginning,
         onContinueWatchingPlayManually = onContinueWatchingPlayManually,

@@ -14,6 +14,8 @@ import com.nuvio.tv.domain.model.StreamDebridCacheState
 import javax.inject.Inject
 import javax.inject.Singleton
 
+private val WHITESPACE_REGEX = Regex("\\s+")
+
 @Singleton
 class DebridStreamFormatter @Inject constructor(
     private val engine: DebridStreamTemplateEngine
@@ -30,7 +32,7 @@ class DebridStreamFormatter @Inject constructor(
         val formattedName = engine.render(settings.streamNameTemplate, values)
             .lineSequence()
             .joinToString(" ") { it.trim() }
-            .replace(Regex("\\s+"), " ")
+            .replace(WHITESPACE_REGEX, " ")
             .trim()
         val formattedDescription = engine.render(settings.streamDescriptionTemplate, values)
             .lineSequence()

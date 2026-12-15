@@ -266,7 +266,8 @@ fun CastSection(
             if (leadingCast.isNotEmpty()) {
                 itemsIndexed(
                     items = leadingCast,
-                    key = { index, member -> leadingCastLazyKey(index, member) }
+                    key = { index, member -> leadingCastLazyKey(index, member) },
+                    contentType = { _, _ -> "cast_member" }
                 ) { index, member ->
                     val isLastLeading = member == leadingCast.last()
                     val endPadding = if (isLastLeading && cast.isNotEmpty()) NuvioTheme.spacing.none else standardGap
@@ -301,7 +302,7 @@ fun CastSection(
             }
 
             if (leadingCast.isNotEmpty() && cast.isNotEmpty()) {
-                item(key = CAST_ROLE_DIVIDER_ID) {
+                item(key = CAST_ROLE_DIVIDER_ID, contentType = "cast_divider") {
                     Box(
                         modifier = Modifier.height(cardSize),
                         contentAlignment = Alignment.Center
@@ -319,7 +320,8 @@ fun CastSection(
 
             itemsIndexed(
                 items = cast,
-                key = { index, member -> castMemberLazyKey(index, member) }
+                key = { index, member -> castMemberLazyKey(index, member) },
+                contentType = { _, _ -> "cast_member" }
             ) { index, member ->
                 val isRestoreTarget = member.tmdbId == restorePersonId
                 val isFirstCastItem = index == 0 && leadingCast.isEmpty()

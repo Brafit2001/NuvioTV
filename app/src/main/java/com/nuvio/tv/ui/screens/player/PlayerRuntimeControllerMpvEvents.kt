@@ -140,6 +140,11 @@ internal fun PlayerRuntimeController.unregisterMpvEventRelay() {
 internal fun PlayerRuntimeController.onMpvEvent(eventId: Int, data: MPVNode) {
     when (eventId) {
         MPV.mpvEvent.MPV_EVENT_START_FILE -> onMpvStartFile(data)
+        MPV.mpvEvent.MPV_EVENT_FILE_LOADED -> if (movieAudio != null) {
+            markMpvTracksStale()
+            updateMpvAvailableTracks()
+            movieAudioReady()
+        }
         MPV.mpvEvent.MPV_EVENT_END_FILE -> onMpvEndFile(data)
         MPV.mpvEvent.MPV_EVENT_SHUTDOWN -> onMpvCoreShutdown()
         else -> Unit
@@ -278,6 +283,7 @@ internal fun PlayerRuntimeController.handleMpvPlaybackError(
         val retryCanHelp = httpCode == null || !isPermanentHttpStatus(httpCode)
         if (retryCanHelp && attemptMpvAutoRetry(detailedError = detailedError, savedPosition = savedPosition)) return
 
+        if (tryNextMovieAudioSource()) return
         finishLoadingDiagnostics("mpv_error")
         cancelNextEpisodeAutoPlayOnFatalError()
         _uiState.update {

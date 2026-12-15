@@ -127,6 +127,7 @@ fun ModernHomeContent(
     trailerPreviewUrls: Map<String, String> = emptyMap(),
     trailerPreviewAudioUrls: Map<String, String> = emptyMap(),
     onNavigateToDetail: (String, String, String) -> Unit,
+    onCatalogClick: (String, String, String) -> Unit = onNavigateToDetail,
     onContinueWatchingClick: (ContinueWatchingItem) -> Unit,
     onContinueWatchingStartFromBeginning: (ContinueWatchingItem) -> Unit = {},
     onContinueWatchingPlayManually: (ContinueWatchingItem) -> Unit = {},
@@ -192,7 +193,7 @@ fun ModernHomeContent(
                     showImdbRatings = uiState.homeImdbRatingsVisibility.showRatings,
                     descriptionAutoScrollEnabled = uiState.heroDescriptionAutoScrollEnabled,
                     onItemClick = { item ->
-                        onNavigateToDetail(item.id, item.apiType, "")
+                        onCatalogClick(item.id, item.apiType, "")
                     },
                     onItemFocus = { item -> onItemFocus(item) }
                 )
@@ -262,10 +263,10 @@ fun ModernHomeContent(
     val isFastScrolling = remember { mutableStateOf(false) }
     val isRapidHorizontalNav = remember { mutableStateOf(false) }
     val focusedCatalogSelection = remember { mutableStateOf<FocusedCatalogSelection?>(null) }
-    var lastRequestedTrailerFocusKey by remember { mutableStateOf<String?>(null) }
+    val lastRequestedTrailerFocusKey = remember { mutableStateOf<String?>(null) }
     val expandedCatalogFocusKey = remember { mutableStateOf<String?>(null) }
     val focusedHeroMediaNonce = remember { mutableIntStateOf(0) }
-    var endedCollectionHeroVideoPlaybackKey by remember { mutableStateOf<String?>(null) }
+    val endedCollectionHeroVideoPlaybackKey = remember { mutableStateOf<String?>(null) }
     val expansionInteractionNonce = remember { mutableIntStateOf(0) }
 
     // Improved Back navigation: when focused item is not the first in a row,
@@ -308,20 +309,22 @@ fun ModernHomeContent(
         }
     }
 
-    val currentView = LocalView.current
-    val metricsHolder = PerformanceMetricsState.getHolderForHierarchy(currentView)
-    LaunchedEffect(verticalRowListState) {
-        snapshotFlow { verticalRowListState.isScrollInProgress }
-            .collect { scrolling ->
-                metricsHolder.state?.putState("HomeScrolling", scrolling.toString())
-            }
-    }
-    val currentEnrichingItemId by rememberUpdatedState(enrichingItemId)
-    LaunchedEffect(Unit) {
-        snapshotFlow { currentEnrichingItemId.value != null }
-            .collect { enriching ->
-                metricsHolder.state?.putState("HeroEnriching", enriching.toString())
-            }
+    if (com.nuvio.tv.BuildConfig.IS_DEBUG_BUILD) {
+        val currentView = LocalView.current
+        val metricsHolder = PerformanceMetricsState.getHolderForHierarchy(currentView)
+        LaunchedEffect(verticalRowListState) {
+            snapshotFlow { verticalRowListState.isScrollInProgress }
+                .collect { scrolling ->
+                    metricsHolder.state?.putState("HomeScrolling", scrolling.toString())
+                }
+        }
+        val currentEnrichingItemId by rememberUpdatedState(enrichingItemId)
+        LaunchedEffect(Unit) {
+            snapshotFlow { currentEnrichingItemId.value != null }
+                .collect { enriching ->
+                    metricsHolder.state?.putState("HeroEnriching", enriching.toString())
+                }
+        }
     }
 
     // Both effects restart when the settled selection or scroll state changes. Hosting them in their
@@ -363,19 +366,19 @@ fun ModernHomeContent(
             verticalRowListState.isScrollInProgress
         ) {
             if (!effectiveAutoplayEnabled) {
-                lastRequestedTrailerFocusKey = null
+                lastRequestedTrailerFocusKey.value = null
                 return@LaunchedEffect
             }
             if (verticalRowListState.isScrollInProgress) return@LaunchedEffect
             val selection = focusedCatalogSelection.value ?: run {
-                lastRequestedTrailerFocusKey = null
+                lastRequestedTrailerFocusKey.value = null
                 return@LaunchedEffect
             }
             val payload = selection.payload as? ModernPayload.Catalog ?: run {
-                lastRequestedTrailerFocusKey = null
+                lastRequestedTrailerFocusKey.value = null
                 return@LaunchedEffect
             }
-            if (selection.focusKey == lastRequestedTrailerFocusKey) return@LaunchedEffect
+            if (selection.focusKey == lastRequestedTrailerFocusKey.value) return@LaunchedEffect
             delay(150)
             if (focusedCatalogSelection.value?.focusKey != selection.focusKey) return@LaunchedEffect
             onRequestTrailerPreview(
@@ -384,7 +387,7 @@ fun ModernHomeContent(
                 payload.trailerReleaseInfo,
                 payload.trailerApiType
             )
-            lastRequestedTrailerFocusKey = selection.focusKey
+            lastRequestedTrailerFocusKey.value = selection.focusKey
         }
     }
 
@@ -445,7 +448,7 @@ fun ModernHomeContent(
                     focusKey = realPayload.focusKey,
                     payload = realPayload
                 )
-                lastRequestedTrailerFocusKey = null
+                lastRequestedTrailerFocusKey.value = null
                 expandedCatalogFocusKey.value = null
             }
         }
@@ -777,9 +780,8 @@ fun ModernHomeContent(
                         (enrichedHero == null && activeItemId != null && heroEnrichmentEnabled && !enrichmentFailed)
                     
                     val activeRowKeyVal = activeRowKey.value
-                    val activeRow = activeRowKeyVal?.let { rowByKey[it] }
-                    val activeRowFallbackBackdrop = activeRow?.items?.list?.firstNotNullOfOrNull { item ->
-                        item.heroPreview.backdrop?.takeIf { it.isNotBlank() }
+                    val activeRowFallbackBackdrop = activeRowKeyVal?.let {
+                        carouselLookups.fallbackBackdropByRow.map[it]
                     }
                     
                     val heroBackdrop = firstNonBlank(
@@ -825,8 +827,6 @@ fun ModernHomeContent(
                     if (focusKey != null && url != null) "$focusKey::${focusedHeroMediaNonce.intValue}::$url" else null
                 }
             }
-            val collectionHeroVideoUrl = collectionHeroVideoUrlState.value
-            val collectionHeroVideoPlaybackKey = collectionHeroVideoPlaybackKeyState.value
             val isScrollStoppedState = remember(verticalRowListState) {
                 derivedStateOf { !verticalRowListState.isScrollInProgress }
             }
@@ -849,26 +849,33 @@ fun ModernHomeContent(
             }
             val shouldPlayCollectionHeroVideoState = remember(
                 isScrollStoppedState,
-                collectionHeroVideoUrl,
-                collectionHeroVideoPlaybackKey,
+                collectionHeroVideoUrlState,
+                collectionHeroVideoPlaybackKeyState,
                 endedCollectionHeroVideoPlaybackKey,
                 isSidebarExpanded
             ) {
                 derivedStateOf {
+                    val collectionUrl = collectionHeroVideoUrlState.value
+                    val collectionPlaybackKey = collectionHeroVideoPlaybackKeyState.value
                     isScrollStoppedState.value &&
                         !isSidebarExpanded.value &&
-                        !collectionHeroVideoUrl.isNullOrBlank() &&
-                        collectionHeroVideoPlaybackKey != null &&
-                        endedCollectionHeroVideoPlaybackKey != collectionHeroVideoPlaybackKey
+                        !collectionUrl.isNullOrBlank() &&
+                        collectionPlaybackKey != null &&
+                        endedCollectionHeroVideoPlaybackKey.value != collectionPlaybackKey
                 }
             }
-            val heroMediaDataState = remember(shouldPlayCollectionHeroVideoState, collectionHeroVideoUrl, heroTrailerUrlsState, collectionHeroVideoPlaybackKey) {
+            val heroMediaDataState = remember(
+                shouldPlayCollectionHeroVideoState,
+                collectionHeroVideoUrlState,
+                heroTrailerUrlsState,
+                collectionHeroVideoPlaybackKeyState
+            ) {
                 derivedStateOf {
                     val shouldPlayCollectionHeroVideo = shouldPlayCollectionHeroVideoState.value
                     val (heroTrailerUrl, heroTrailerAudioUrl) = heroTrailerUrlsState.value
-                    val url = if (shouldPlayCollectionHeroVideo) collectionHeroVideoUrl else heroTrailerUrl
+                    val url = if (shouldPlayCollectionHeroVideo) collectionHeroVideoUrlState.value else heroTrailerUrl
                     val audioUrl = if (shouldPlayCollectionHeroVideo) null else heroTrailerAudioUrl
-                    val playbackKey = if (shouldPlayCollectionHeroVideo) collectionHeroVideoPlaybackKey else heroTrailerUrl
+                    val playbackKey = if (shouldPlayCollectionHeroVideo) collectionHeroVideoPlaybackKeyState.value else heroTrailerUrl
                     Triple(url, audioUrl, playbackKey)
                 }
             }
@@ -878,10 +885,7 @@ fun ModernHomeContent(
             val heroMediaMutedState = remember(uiState.focusedPosterBackdropTrailerMuted) {
                 derivedStateOf { uiState.focusedPosterBackdropTrailerMuted }
             }
-            var heroTrailerFirstFrameRendered by remember { mutableStateOf(false) }
-            LaunchedEffect(heroMediaDataState.value.third) {
-                heroTrailerFirstFrameRendered = false
-            }
+            val heroTrailerFirstFrameRendered = remember { mutableStateOf(false) }
 
             // Collection hero videos should trigger the same fullscreen layout
             // and content fade as catalog trailers — otherwise the video plays
@@ -889,17 +893,22 @@ fun ModernHomeContent(
             val isTrailerPlayingFullscreenState = remember(
                 fullScreenBackdrop,
                 shouldPlayCatalogHeroTrailerState,
-                shouldPlayCollectionHeroVideoState
+                shouldPlayCollectionHeroVideoState,
+                heroTrailerFirstFrameRendered
             ) {
                 derivedStateOf {
                     fullScreenBackdrop &&
                         (shouldPlayCatalogHeroTrailerState.value || shouldPlayCollectionHeroVideoState.value) &&
-                        heroTrailerFirstFrameRendered
+                        heroTrailerFirstFrameRendered.value
                 }
             }
-            // Keep the top-level flag in sync so the row-scroll BackHandler
-            // stays disabled while a fullscreen trailer is visible.
-            fullscreenTrailerPlaying.value = isTrailerPlayingFullscreenState.value
+            // Keep the top-level flag and first-frame reset isolated from ModernHomeContent composition.
+            IsolatedReadScope {
+                LaunchedEffect(heroMediaDataState.value.third) {
+                    heroTrailerFirstFrameRendered.value = false
+                }
+                fullscreenTrailerPlaying.value = isTrailerPlayingFullscreenState.value
+            }
             fullscreenTrailerDismiss.value = remember(focusedCatalogSelection, expandedCatalogFocusKey) {
                 {
                     focusedCatalogSelection.value = null
@@ -911,6 +920,7 @@ fun ModernHomeContent(
                 shouldPlayHeroTrailerState,
                 heroMediaDataState,
                 heroMediaMutedState,
+                heroTrailerFirstFrameRendered,
                 fullScreenBackdrop
             ) {
                 derivedStateOf {
@@ -922,7 +932,7 @@ fun ModernHomeContent(
                         preview = preview,
                         enrichmentActive = enrichmentActive,
                         shouldPlayTrailer = shouldPlayHeroTrailerState.value,
-                        trailerFirstFrameRendered = heroTrailerFirstFrameRendered,
+                        trailerFirstFrameRendered = heroTrailerFirstFrameRendered.value,
                         trailerUrl = heroMediaUrl,
                         trailerAudioUrl = heroMediaAudioUrl,
                         trailerPlaybackKey = heroMediaPlaybackKey,
@@ -1086,21 +1096,17 @@ fun ModernHomeContent(
                 }
             }
 
-            val fullScreenBackdropUpdated by rememberUpdatedState(fullScreenBackdrop)
-            val shouldPlayCatalogHeroTrailerUpdated by rememberUpdatedState(shouldPlayCatalogHeroTrailerState.value)
-            val shouldPlayCollectionHeroVideoUpdated by rememberUpdatedState(shouldPlayCollectionHeroVideoState.value)
-            val heroTrailerFirstFrameRenderedUpdated by rememberUpdatedState(heroTrailerFirstFrameRendered)
-
             val onTrailerEndedLambda = remember {
                 {
-                    if (shouldPlayCollectionHeroVideoState.value && collectionHeroVideoPlaybackKey != null) {
-                        endedCollectionHeroVideoPlaybackKey = collectionHeroVideoPlaybackKey
+                    val playbackKey = collectionHeroVideoPlaybackKeyState.value
+                    if (shouldPlayCollectionHeroVideoState.value && playbackKey != null) {
+                        endedCollectionHeroVideoPlaybackKey.value = playbackKey
                     } else {
                         expandedCatalogFocusKey.value = null
                     }
                 }
             }
-            val onFirstFrameRenderedLambda = remember { { heroTrailerFirstFrameRendered = true } }
+            val onFirstFrameRenderedLambda = remember { { heroTrailerFirstFrameRendered.value = true } }
 
             ModernHeroSection(
                 heroSceneState = heroSceneStateLambda,
@@ -1113,15 +1119,28 @@ fun ModernHomeContent(
             )
 
             // Fade content rows when ANY hero media (catalog trailer or collection
-            // hero video) is playing in fullscreen — not just catalog trailers.
-            val trailerContentAlphaState = animateFloatAsState(
-                targetValue = if (fullScreenBackdropUpdated && (shouldPlayCatalogHeroTrailerUpdated || shouldPlayCollectionHeroVideoUpdated) && heroTrailerFirstFrameRenderedUpdated) 0f else 1f,
-                animationSpec = tween(durationMillis = 480),
-                label = "trailerContentFade"
-            )
+            // hero video) is playing in fullscreen — isolated so toggling fullscreen
+            // trailer playback does not recompose ModernHomeContent.
+            val trailerContentAlphaHolder = remember {
+                object {
+                    var state: State<Float>? = null
+                }
+            }
+            IsolatedReadScope {
+                val animatedAlpha = animateFloatAsState(
+                    targetValue = if (isTrailerPlayingFullscreenState.value) 0f else 1f,
+                    animationSpec = tween(durationMillis = 480),
+                    label = "trailerContentFade"
+                )
+                trailerContentAlphaHolder.state = animatedAlpha
+            }
 
-            val shouldPlayTrailerLambda = remember { { shouldPlayCatalogHeroTrailerUpdated || shouldPlayCollectionHeroVideoUpdated } }
-            val heroTrailerRenderedLambda = remember { { heroTrailerFirstFrameRenderedUpdated } }
+            val shouldPlayTrailerLambda = remember(shouldPlayCatalogHeroTrailerState, shouldPlayCollectionHeroVideoState) {
+                { shouldPlayCatalogHeroTrailerState.value || shouldPlayCollectionHeroVideoState.value }
+            }
+            val heroTrailerRenderedLambda = remember(heroTrailerFirstFrameRendered) {
+                { heroTrailerFirstFrameRendered.value }
+            }
 
             val heroMetadataModifier = remember(rowHorizontalPadding, rowsViewportHeight) {
                 Modifier
@@ -1187,7 +1206,7 @@ fun ModernHomeContent(
                     onRowItemFocusedPassedDown.value.invoke(rowKey, index, isCw)
                 }
             }
-            val stableTrailerContentAlphaLambda = remember { { trailerContentAlphaState.value } }
+            val stableTrailerContentAlphaLambda = remember { { trailerContentAlphaHolder.state?.value ?: 1f } }
             val stableExpandedTrailerPreviewUrl = remember(heroTrailerUrlsState) { { heroTrailerUrlsState.value.first } }
             val stableExpandedTrailerPreviewAudioUrl = remember(heroTrailerUrlsState) { { heroTrailerUrlsState.value.second } }
             val stableEnrichedPreviews = remember(enrichedPreviews) { derivedStateOf { enrichedPreviews.value.asStable() } }
@@ -1217,7 +1236,7 @@ fun ModernHomeContent(
                 trailerContentAlpha = stableTrailerContentAlphaLambda,
                 verticalRowBringIntoViewSpec = verticalRowBringIntoViewSpec,
                 onRowItemFocusedInternal = onRowItemFocusedInternalLambda,
-                onNavigateToDetail = onNavigateToDetail,
+                onNavigateToDetail = onCatalogClick,
                 onNavigateToFolderDetail = onNavigateToFolderDetail,
                 onLoadMoreCatalog = onLoadMoreCatalog,
                 onContinueWatchingClick = onContinueWatchingClick,
@@ -1277,48 +1296,50 @@ fun ModernHomeContent(
             )
     }
 
-    val selectedOptionsItem = optionsItem.value
-    if (selectedOptionsItem != null) {
-        ContinueWatchingOptionsDialog(
-            item = selectedOptionsItem,
-            onDismiss = { optionsItem.value = null },
-            onRemove = {
-                val targetIndex = if (uiState.continueWatchingItems.size <= 1) null
-                else (lastFocusedContinueWatchingIndex.intValue).coerceAtMost(uiState.continueWatchingItems.size - 2).coerceAtLeast(0)
-                pendingRowFocusKey.value = if (targetIndex != null) "continue_watching" else null
-                pendingRowFocusIndex.value = targetIndex
-                pendingRowFocusNonce.intValue++
-                onRemoveContinueWatching(
-                    selectedOptionsItem.contentId(),
-                    selectedOptionsItem.season(),
-                    selectedOptionsItem.episode(),
-                    selectedOptionsItem is ContinueWatchingItem.NextUp
-                )
-                optionsItem.value = null
-            },
-            onDetails = {
-                onNavigateToDetail(selectedOptionsItem.contentId(), selectedOptionsItem.contentType(), "")
-                optionsItem.value = null
-            },
-            onStartFromBeginning = {
-                onContinueWatchingStartFromBeginning(selectedOptionsItem)
-                optionsItem.value = null
-            },
-            showPlayManually = showContinueWatchingManualPlayOption,
-            onPlayManually = {
-                onContinueWatchingPlayManually(selectedOptionsItem)
-                optionsItem.value = null
-            },
-            onMarkWatched = {
-                val targetIndex = if (uiState.continueWatchingItems.size <= 1) null
-                else lastFocusedContinueWatchingIndex.intValue.coerceAtMost(uiState.continueWatchingItems.lastIndex)
-                pendingRowFocusKey.value = if (targetIndex != null) "continue_watching" else null
-                pendingRowFocusIndex.value = targetIndex
-                pendingRowFocusNonce.intValue++
-                onMarkContinueWatchingWatched(selectedOptionsItem)
-                optionsItem.value = null
-            }
-        )
+    IsolatedReadScope {
+        val selectedOptionsItem = optionsItem.value
+        if (selectedOptionsItem != null) {
+            ContinueWatchingOptionsDialog(
+                item = selectedOptionsItem,
+                onDismiss = { optionsItem.value = null },
+                onRemove = {
+                    val targetIndex = if (uiState.continueWatchingItems.size <= 1) null
+                    else (lastFocusedContinueWatchingIndex.intValue).coerceAtMost(uiState.continueWatchingItems.size - 2).coerceAtLeast(0)
+                    pendingRowFocusKey.value = if (targetIndex != null) "continue_watching" else null
+                    pendingRowFocusIndex.value = targetIndex
+                    pendingRowFocusNonce.intValue++
+                    onRemoveContinueWatching(
+                        selectedOptionsItem.contentId(),
+                        selectedOptionsItem.season(),
+                        selectedOptionsItem.episode(),
+                        selectedOptionsItem is ContinueWatchingItem.NextUp
+                    )
+                    optionsItem.value = null
+                },
+                onDetails = {
+                    onNavigateToDetail(selectedOptionsItem.contentId(), selectedOptionsItem.contentType(), "")
+                    optionsItem.value = null
+                },
+                onStartFromBeginning = {
+                    onContinueWatchingStartFromBeginning(selectedOptionsItem)
+                    optionsItem.value = null
+                },
+                showPlayManually = showContinueWatchingManualPlayOption,
+                onPlayManually = {
+                    onContinueWatchingPlayManually(selectedOptionsItem)
+                    optionsItem.value = null
+                },
+                onMarkWatched = {
+                    val targetIndex = if (uiState.continueWatchingItems.size <= 1) null
+                    else lastFocusedContinueWatchingIndex.intValue.coerceAtMost(uiState.continueWatchingItems.lastIndex)
+                    pendingRowFocusKey.value = if (targetIndex != null) "continue_watching" else null
+                    pendingRowFocusIndex.value = targetIndex
+                    pendingRowFocusNonce.intValue++
+                    onMarkContinueWatchingWatched(selectedOptionsItem)
+                    optionsItem.value = null
+                }
+            )
+        }
     }
 }
 @Composable

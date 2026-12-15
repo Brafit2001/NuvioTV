@@ -95,10 +95,13 @@ fun MetaLinkDto.toDomain(): MetaLink? {
     }
 }
 
+private val EPISODE_HOURS_REGEX = Regex("(\\d+)\\s*h")
+private val EPISODE_MINUTES_REGEX = Regex("(\\d+)\\s*m(?:in)?")
+
 private fun parseEpisodeRuntimeMinutes(runtime: String?): Int? {
     val normalized = runtime?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
-    val hourMatch = "(\\d+)\\s*h".toRegex().find(normalized)
-    val minuteMatch = "(\\d+)\\s*m(?:in)?".toRegex().find(normalized)
+    val hourMatch = EPISODE_HOURS_REGEX.find(normalized)
+    val minuteMatch = EPISODE_MINUTES_REGEX.find(normalized)
     val hours = hourMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
     val minutes = minuteMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
     if (hours != null || minutes != null) {

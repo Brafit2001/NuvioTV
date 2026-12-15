@@ -139,7 +139,8 @@ fun MoreLikeThisSection(
         ) {
             itemsIndexed(
                 items = items,
-                key = { index, item -> previewRowLazyKey(index, item.id, item.name) }
+                key = { index, item -> previewRowLazyKey(index, item.id, item.name) },
+                contentType = { _, _ -> "more_like_this_card" }
             ) { index, item ->
                 val isRestoreTarget = item.id == restoreItemId
                 val isFirstItem = index == 0

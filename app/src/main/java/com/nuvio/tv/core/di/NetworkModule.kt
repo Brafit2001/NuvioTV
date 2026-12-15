@@ -95,7 +95,7 @@ object NetworkModule {
     @Provides
     @Singleton
     fun provideMoshi(): Moshi = Moshi.Builder()
-        .add(KotlinJsonAdapterFactory())
+        .addLast(KotlinJsonAdapterFactory())
         .build()
 
     /** Validating client for fixed first-party endpoints. Addon URLs use `addonPermissive`. */
@@ -129,10 +129,13 @@ object NetworkModule {
                     response
                 }
             }
-            .addInterceptor(HttpLoggingInterceptor().apply {
-                level = if (BuildConfig.DEBUG) HttpLoggingInterceptor.Level.BASIC
-                        else HttpLoggingInterceptor.Level.NONE
-            })
+            .apply {
+                if (BuildConfig.DEBUG) {
+                    addInterceptor(HttpLoggingInterceptor().apply {
+                        level = HttpLoggingInterceptor.Level.BASIC
+                    })
+                }
+            }
             .build()
     }
 
@@ -167,53 +170,41 @@ object NetworkModule {
     @Provides
     @Singleton
     @Named("customServerAuth")
-    fun provideCustomServerAuthHttpClient(): OkHttpClient = OkHttpClient.Builder()
-        .dns(IPv4FirstDns())
-        .socketFactory(NoDelaySocketFactory)
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .addInterceptor { chain ->
-            val version = BuildConfig.VERSION_NAME.ifBlank { "dev" }
-            val request = chain.request().newBuilder()
-                .header("User-Agent", "Nuvio/$version")
-                .header("Accept-Language", buildAcceptLanguageHeader())
-                .build()
-            chain.proceed(request)
+    fun provideCustomServerAuthHttpClient(
+        okHttpClient: OkHttpClient
+    ): OkHttpClient = okHttpClient.newBuilder()
+        .cache(null)
+        .apply {
+            interceptors().removeAll { it is SentryNetworkBreadcrumbInterceptor }
+            networkInterceptors().clear()
         }
-        .addInterceptor(HttpLoggingInterceptor().apply {
-            level = if (BuildConfig.DEBUG) HttpLoggingInterceptor.Level.BASIC
-            else HttpLoggingInterceptor.Level.NONE
-        })
         .build()
 
     @Provides
     @Singleton
     @Named("directDebrid")
-    fun provideDirectDebridOkHttpClient(): OkHttpClient =
-        OkHttpClient.Builder()
-            .dns(IPv4FirstDns())
-            .socketFactory(NoDelaySocketFactory)
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .addInterceptor { chain ->
-                val version = BuildConfig.VERSION_NAME.ifBlank { "dev" }
-                val request = chain.request().newBuilder()
-                    .header("User-Agent", "Nuvio/$version")
-                    .header("Accept-Language", buildAcceptLanguageHeader())
-                    .build()
-                chain.proceed(request)
-            }
-            .addInterceptor(SentryNetworkBreadcrumbInterceptor())
-            .build()
+    fun provideDirectDebridOkHttpClient(
+        okHttpClient: OkHttpClient
+    ): OkHttpClient = okHttpClient.newBuilder()
+        .cache(null)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .apply {
+            interceptors().removeAll { it is HttpLoggingInterceptor }
+            networkInterceptors().clear()
+        }
+        .build()
 
     @Provides
     @Singleton
     @Named("simkl")
-    fun provideSimklOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
-        .dns(IPv4FirstDns())
-        .socketFactory(NoDelaySocketFactory)
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+    fun provideSimklOkHttpClient(
+        okHttpClient: OkHttpClient
+    ): OkHttpClient = okHttpClient.newBuilder()
+        .cache(null)
+        .apply {
+            interceptors().clear()
+            networkInterceptors().clear()
+        }
         .build()
 
     @Provides

@@ -372,6 +372,7 @@ class LibraryRepositoryImpl @Inject constructor(
     }
 
     private suspend fun hydrateLibraryLogos(items: List<LibraryEntry>) {
+        val logoUpdates = mutableMapOf<Pair<String, String>, String>()
         items.take(20).forEach { entry ->
             hydratedLogoIds.add(entry.id)
             runCatching {
@@ -379,9 +380,12 @@ class LibraryRepositoryImpl @Inject constructor(
                     .firstOrNull { it is NetworkResult.Success }
                 val logo = (result as? NetworkResult.Success)?.data?.logo
                 if (logo != null) {
-                    libraryPreferences.updateLogo(entry.id, entry.type, logo)
+                    logoUpdates[entry.id to entry.type] = logo
                 }
             }.onFailure { Log.w("LibraryRepo", "Logo hydration failed for ${entry.id}", it) }
+        }
+        if (logoUpdates.isNotEmpty()) {
+            libraryPreferences.updateLogos(logoUpdates)
         }
     }
 }

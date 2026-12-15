@@ -25,9 +25,21 @@ class NuvioFocusRingStyle internal constructor(
     fun border(width: Dp, alpha: Float = 1f): BorderStroke {
         return BorderStroke(width, brush(alpha))
     }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is NuvioFocusRingStyle) return false
+        return solidColor == other.solidColor && gradientColors == other.gradientColors
+    }
+
+    override fun hashCode(): Int {
+        var result = solidColor.hashCode()
+        result = 31 * result + gradientColors.hashCode()
+        return result
+    }
 }
 
-fun ThemeColorPalette.accentBrush(): Brush = createThemeBrush(accentGradient)
+fun ThemeColorPalette.accentBrush(): Brush = cachedAccentBrush
 
 internal fun createThemeBrush(colors: List<Color>): Brush {
     return if (colors.size == 1) {

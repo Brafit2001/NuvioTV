@@ -69,8 +69,16 @@ class TraktLibraryService @Inject constructor(
 
     init {
         scope.launch {
+            var isInitialEmission = true
             profileManager.activeProfileId
                 .collectLatest {
+                    if (isInitialEmission) {
+                        // Skip the initial cold-start profile emission so we don't hit Trakt
+                        // watchlist + personal lists until Library is actually observed/opened
+                        // (observeAllItems / observeListTabs / observeMembership call ensureFresh()).
+                        isInitialEmission = false
+                        return@collectLatest
+                    }
                     resetProfileScopedState()
                     refresh(force = true)
                 }

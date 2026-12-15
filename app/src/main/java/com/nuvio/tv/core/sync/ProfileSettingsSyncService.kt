@@ -190,6 +190,7 @@ class ProfileSettingsSyncService @Inject constructor(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val syncMutex = Mutex()
+    private val gson = com.google.gson.Gson()
 
     @Volatile
     private var applyingRemoteBlob: Boolean = false
@@ -698,24 +699,7 @@ class ProfileSettingsSyncService @Inject constructor(
             else -> credentialProfileSettingsKeys[feature].orEmpty()
         }
         if (keyNames.isEmpty()) return emptyMap()
-        val entries = mutableMapOf<Preferences.Key<*>, Any>()
-        keyNames.forEach { keyName ->
-            val stringKey = stringPreferencesKey(keyName)
-            runCatching { mutablePrefs[stringKey] }.getOrNull()?.let { entries[stringKey] = it }
-            val booleanKey = booleanPreferencesKey(keyName)
-            runCatching { mutablePrefs[booleanKey] }.getOrNull()?.let { entries[booleanKey] = it }
-            val intKey = intPreferencesKey(keyName)
-            runCatching { mutablePrefs[intKey] }.getOrNull()?.let { entries[intKey] = it }
-            val longKey = longPreferencesKey(keyName)
-            runCatching { mutablePrefs[longKey] }.getOrNull()?.let { entries[longKey] = it }
-            val floatKey = floatPreferencesKey(keyName)
-            runCatching { mutablePrefs[floatKey] }.getOrNull()?.let { entries[floatKey] = it }
-            val doubleKey = doublePreferencesKey(keyName)
-            runCatching { mutablePrefs[doubleKey] }.getOrNull()?.let { entries[doubleKey] = it }
-            val stringSetKey = stringSetPreferencesKey(keyName)
-            runCatching { mutablePrefs[stringSetKey] }.getOrNull()?.let { entries[stringSetKey] = it }
-        }
-        return entries
+        return mutablePrefs.asMap().filterKeys { it.name in keyNames }
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -723,7 +707,6 @@ class ProfileSettingsSyncService @Inject constructor(
         mutablePrefs: MutablePreferences,
         entries: Map<Preferences.Key<*>, Any>
     ) {
-        val gson = com.google.gson.Gson()
         entries.forEach { (key, value) ->
             when (value) {
                 is String -> mutablePrefs[key as Preferences.Key<String>] = value

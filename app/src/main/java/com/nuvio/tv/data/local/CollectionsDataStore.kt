@@ -23,9 +23,12 @@ import com.nuvio.tv.domain.model.TraktCollectionSource
 import com.nuvio.tv.domain.model.TraktListSort
 import com.nuvio.tv.domain.model.TraktSortHow
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import java.util.UUID
 import javax.inject.Inject
@@ -52,15 +55,19 @@ class CollectionsDataStore @Inject constructor(
         factory.get(profileId, FEATURE)
 
     private val gson = Gson()
+    private val serializableCollectionListType = object : TypeToken<List<SerializableCollection>>() {}.type
+    private val validationListType = object : TypeToken<List<Map<String, Any?>>>() {}.type
     private val collectionsKey = stringPreferencesKey("collections_json")
     private fun string(resId: Int, vararg args: Any): String = appContext.getString(resId, *args)
 
     val collections: Flow<List<Collection>> =
         profileManager.activeProfileId.flatMapLatest { pid ->
-            factory.get(pid, FEATURE).data.map { prefs ->
-                parseCollections(prefs[collectionsKey])
-            }
-        }
+            factory.get(pid, FEATURE).data
+                .map { prefs -> prefs[collectionsKey] }
+                .distinctUntilChanged()
+                .map { json -> parseCollections(json) }
+                .flowOn(Dispatchers.Default)
+        }.distinctUntilChanged()
 
     suspend fun setCollections(collections: List<Collection>) {
         store().edit { prefs ->
@@ -126,8 +133,7 @@ class CollectionsDataStore @Inject constructor(
     fun validateCollectionsJson(json: String): ValidationResult {
         if (json.isBlank()) return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_empty_input))
         return try {
-            val type = object : TypeToken<List<Map<String, Any?>>>() {}.type
-            val parsed = gson.fromJson<List<Map<String, Any?>>>(json, type)
+            val parsed = gson.fromJson<List<Map<String, Any?>>>(json, validationListType)
                 ?: return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_expected_array))
             if (parsed.isEmpty()) return ValidationResult(false, appContext.getString(com.nuvio.tv.R.string.collections_import_error_empty_array))
 
@@ -184,8 +190,7 @@ class CollectionsDataStore @Inject constructor(
     private fun parseCollections(json: String?): List<Collection> {
         if (json.isNullOrBlank()) return emptyList()
         return try {
-            val type = object : TypeToken<List<SerializableCollection>>() {}.type
-            val parsed = gson.fromJson<List<SerializableCollection>>(json, type).orEmpty()
+            val parsed = gson.fromJson<List<SerializableCollection>>(json, serializableCollectionListType).orEmpty()
             // Deduplicate by ID at parse level to prevent duplicate LazyColumn keys
             // even if stored data contains duplicates (e.g. from sync or corrupted state).
             parsed.map { it.toDomain() }

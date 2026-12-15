@@ -1,8 +1,10 @@
 package com.nuvio.tv.ui.util
 
 import android.graphics.Bitmap
+import android.os.Build
 import coil3.size.Size
 import coil3.transform.Transformation
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.min
 
 /**
@@ -19,12 +21,31 @@ class BlurTransformation(
 
     override suspend fun transform(input: Bitmap, size: Size): Bitmap {
         val r = radius.coerceIn(1, 250)
+        val scaledWidth = (input.width / DOWNSAMPLE_FACTOR).coerceAtLeast(1)
+        val scaledHeight = (input.height / DOWNSAMPLE_FACTOR).coerceAtLeast(1)
+        val scaledRadius = (r / DOWNSAMPLE_FACTOR).coerceAtLeast(1)
 
-        // Work on a mutable copy
-        val bitmap = input.copy(Bitmap.Config.ARGB_8888, true)
-            ?: return input
+        val source = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && input.config == Bitmap.Config.HARDWARE) {
+            input.copy(Bitmap.Config.ARGB_8888, false) ?: return input
+        } else {
+            input
+        }
+        val scaled = Bitmap.createScaledBitmap(source, scaledWidth, scaledHeight, true)
+        if (source !== input) {
+            source.recycle()
+        }
 
-        stackBlur(bitmap, r)
+        val bitmap = if (scaled.isMutable && scaled.config == Bitmap.Config.ARGB_8888) {
+            scaled
+        } else {
+            val copy = scaled.copy(Bitmap.Config.ARGB_8888, true) ?: return scaled
+            if (scaled !== input) {
+                scaled.recycle()
+            }
+            copy
+        }
+
+        stackBlur(bitmap, scaledRadius)
         return bitmap
     }
 
@@ -39,12 +60,7 @@ class BlurTransformation(
         bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
 
         val div = radius + radius + 1
-        val divSum = (div + 1) shr 1
-        val divSumSq = divSum * divSum
-        val mulTable = IntArray(256 * divSumSq)
-        for (i in mulTable.indices) {
-            mulTable[i] = i / divSumSq
-        }
+        val mulTable = mulTableFor(radius)
 
         val vMin = IntArray(maxOf(w, h))
         val stack = IntArray(div)
@@ -250,5 +266,23 @@ class BlurTransformation(
         }
 
         bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
+    }
+
+    companion object {
+        private const val DOWNSAMPLE_FACTOR = 4
+        private const val MAX_CACHED_TABLES = 16
+        private val mulTableCache = ConcurrentHashMap<Int, IntArray>()
+
+        private fun mulTableFor(radius: Int): IntArray {
+            mulTableCache[radius]?.let { return it }
+            val div = radius + radius + 1
+            val divSum = (div + 1) shr 1
+            val divSumSq = divSum * divSum
+            val table = IntArray(256 * divSumSq) { it / divSumSq }
+            if (mulTableCache.size < MAX_CACHED_TABLES) {
+                mulTableCache.putIfAbsent(radius, table)
+            }
+            return mulTableCache[radius] ?: table
+        }
     }
 }

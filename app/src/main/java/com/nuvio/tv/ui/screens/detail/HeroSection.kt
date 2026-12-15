@@ -65,7 +65,6 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
-import android.util.Log
 import com.nuvio.tv.R
 import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.Meta
@@ -94,6 +93,9 @@ import com.nuvio.tv.ui.util.rememberRawSvgPainter
 import java.util.Locale
 
 private const val MAX_VISIBLE_HERO_GENRES = 6
+private val TWO_LETTER_COUNTRY_REGEX = Regex("[A-Za-z]{2}")
+private val RUNTIME_HOURS_REGEX = Regex("(\\d+)\\s*h")
+private val RUNTIME_MINUTES_REGEX = Regex("(\\d+)\\s*m")
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -709,7 +711,6 @@ private fun MetaInfoRow(
             else -> meta.status?.trim()?.takeIf { it.isNotBlank() }?.uppercase()
         }
     }
-    Log.d("HeroBadge", "name=${meta.name} ageRating=${meta.ageRating} status=${meta.status} ageRatingBadge=$ageRatingBadge statusBadge=$statusBadge")
     val secondaryItems = remember(runtimeText, meta.country, meta.language) {
         buildList<String> {
             runtimeText?.takeIf { it.isNotBlank() }?.let { add(it) }
@@ -900,7 +901,7 @@ private fun normalizeCountryLabel(raw: String): String {
         .split(",")
         .joinToString(", ") { part ->
             val code = part.trim()
-            if (code.matches(Regex("[A-Za-z]{2}"))) {
+            if (code.matches(TWO_LETTER_COUNTRY_REGEX)) {
                 Locale("", code).getDisplayCountry(displayLocale).takeIf { it.isNotBlank() } ?: code
             } else {
                 code
@@ -935,8 +936,8 @@ private fun formatRuntime(runtime: String): String? {
     val trimmed = runtime.trim()
     // Already in "Xh Ym" or "Xh" format
     if (trimmed.contains('h') || trimmed.contains('m')) {
-        val hours = Regex("(\\d+)\\s*h").find(trimmed)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        val mins = Regex("(\\d+)\\s*m").find(trimmed)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        val hours = RUNTIME_HOURS_REGEX.find(trimmed)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        val mins = RUNTIME_MINUTES_REGEX.find(trimmed)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         val total = hours * 60 + mins
         if (total > 0) return if (total >= 60) {
             val h = total / 60; val m = total % 60

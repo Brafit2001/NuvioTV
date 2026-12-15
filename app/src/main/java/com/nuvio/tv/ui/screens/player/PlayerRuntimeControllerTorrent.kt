@@ -53,6 +53,7 @@ internal fun PlayerRuntimeController.stopTorrentStream() {
     isTorrentStream = false
     currentInfoHash = null
     currentFileIdx = null
+    _torrentStats.value = TorrentStatsUiState()
 }
 
 internal fun PlayerRuntimeController.observeTorrentState() {
@@ -65,11 +66,16 @@ internal fun PlayerRuntimeController.observeTorrentState() {
                 is TorrentState.Streaming -> onTorrentStreaming(torrentState)
                 is TorrentState.Error -> {
                     Log.e(TAG, "Torrent error: ${torrentState.message}")
+                    _torrentStats.update {
+                        it.copy(
+                            bufferingMessage = null,
+                            bufferingProgress = 0f
+                        )
+                    }
                     _uiState.update {
                         it.copy(
                             error = context.getString(R.string.player_error_torrent, torrentState.message),
-                            showLoadingOverlay = false,
-                            torrentBufferingMessage = null
+                            showLoadingOverlay = false
                         )
                     }
                 }
@@ -101,22 +107,25 @@ private fun PlayerRuntimeController.onTorrentConnecting(torrentState: TorrentSta
         phase = "torrent_connecting_peers",
         message = message
     )
+    _torrentStats.update {
+        if (it.bufferingMessage == null && it.bufferingProgress == 0f) it
+        else it.copy(bufferingMessage = null, bufferingProgress = 0f)
+    }
     _uiState.update {
         it.copy(
             showLoadingOverlay = true,
             loadingMessage = message,
-            loadingProgress = null,
-            torrentBufferingMessage = null
+            loadingProgress = null
         )
     }
 }
 
 private fun PlayerRuntimeController.onTorrentStreaming(torrentState: TorrentState.Streaming) {
-    val speed = formatSpeed(context, torrentState.downloadSpeed)
-    val peerInfo = context.getString(R.string.player_torrent_peer_info, torrentState.seeds, torrentState.peers)
-    val statsHidden = _uiState.value.hideTorrentStats
+    val state = _uiState.value
+    val statsHidden = state.hideTorrentStats
 
     if (!hasRenderedFirstFrame) {
+        torrentService.setSteadyPlayback(false)
         val bufferedAheadMs = _exoPlayer
             ?.let { player -> (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L) }
             ?: 0L
@@ -128,6 +137,8 @@ private fun PlayerRuntimeController.onTorrentStreaming(torrentState: TorrentStat
         val message = if (statsHidden) {
             null
         } else {
+            val speed = formatSpeed(context, torrentState.downloadSpeed)
+            val peerInfo = context.getString(R.string.player_torrent_peer_info, torrentState.seeds, torrentState.peers)
             context.getString(
                 R.string.player_torrent_loading_status,
                 formatMB(context, torrentState.loadedBytes),
@@ -141,32 +152,49 @@ private fun PlayerRuntimeController.onTorrentStreaming(torrentState: TorrentStat
             progress = progress,
             detail = "${torrentState.seeds}/${torrentState.peers}"
         )
+        _torrentStats.update {
+            it.copy(
+                downloadSpeed = torrentState.downloadSpeed,
+                uploadSpeed = torrentState.uploadSpeed,
+                peers = torrentState.peers,
+                seeds = torrentState.seeds,
+                bufferProgress = torrentState.bufferProgress,
+                totalProgress = torrentState.totalProgress,
+                bufferingMessage = null
+            )
+        }
         _uiState.update {
             it.copy(
                 showLoadingOverlay = true,
                 loadingMessage = message,
-                loadingProgress = progress,
-                torrentDownloadSpeed = torrentState.downloadSpeed,
-                torrentUploadSpeed = torrentState.uploadSpeed,
-                torrentPeers = torrentState.peers,
-                torrentSeeds = torrentState.seeds,
-                torrentBufferProgress = torrentState.bufferProgress,
-                torrentTotalProgress = torrentState.totalProgress,
-                torrentBufferingMessage = null
+                loadingProgress = progress
             )
         }
     } else {
-        val message = if (statsHidden) null else context.getString(R.string.player_torrent_status, peerInfo, speed)
-        _uiState.update {
+        torrentService.setSteadyPlayback(!state.isBuffering)
+        if (state.loadingProgress != null) {
+            _uiState.update { it.copy(loadingProgress = null) }
+        }
+        // Skip UI telemetry updates when neither the stats overlay nor the rebuffering UI is visible.
+        if (statsHidden || (!state.showTorrentStats && !state.isBuffering)) {
+            return
+        }
+        val message = if (state.isBuffering) {
+            val speed = formatSpeed(context, torrentState.downloadSpeed)
+            val peerInfo = context.getString(R.string.player_torrent_peer_info, torrentState.seeds, torrentState.peers)
+            context.getString(R.string.player_torrent_status, peerInfo, speed)
+        } else {
+            null
+        }
+        _torrentStats.update {
             it.copy(
-                loadingProgress = null,
-                torrentDownloadSpeed = torrentState.downloadSpeed,
-                torrentUploadSpeed = torrentState.uploadSpeed,
-                torrentPeers = torrentState.peers,
-                torrentSeeds = torrentState.seeds,
-                torrentBufferProgress = torrentState.bufferProgress,
-                torrentTotalProgress = torrentState.totalProgress,
-                torrentBufferingMessage = message
+                downloadSpeed = torrentState.downloadSpeed,
+                uploadSpeed = torrentState.uploadSpeed,
+                peers = torrentState.peers,
+                seeds = torrentState.seeds,
+                bufferProgress = torrentState.bufferProgress,
+                totalProgress = torrentState.totalProgress,
+                bufferingMessage = message
             )
         }
     }

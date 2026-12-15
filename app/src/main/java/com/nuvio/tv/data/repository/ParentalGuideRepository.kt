@@ -3,6 +3,11 @@ package com.nuvio.tv.data.repository
 import android.util.Log
 import com.nuvio.tv.data.remote.api.ImdbApiParentsGuideCategory
 import com.nuvio.tv.data.remote.api.ParentalGuideApi
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -23,27 +28,41 @@ data class ParentalGuideResult(
 class ParentalGuideRepository @Inject constructor(
     private val api: ParentalGuideApi
 ) {
-    private val cache = ConcurrentHashMap<String, ParentalGuideResult>()
+    private val maxCacheEntries = 256
+    private val cacheLock = Any()
+    private val cache = object : LinkedHashMap<String, ParentalGuideResult>(maxCacheEntries, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ParentalGuideResult>?): Boolean =
+            size > maxCacheEntries
+    }
+    private val inFlight = ConcurrentHashMap<String, Deferred<ParentalGuideResult?>>()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     suspend fun getParentalGuide(imdbId: String): ParentalGuideResult? {
         if (!imdbId.startsWith("tt")) return null
 
-        cache[imdbId]?.let { return it }
+        synchronized(cacheLock) { cache[imdbId] }?.let { return it }
 
-        return try {
-            val response = api.getParentsGuide(imdbId)
-            if (response.isSuccessful && !response.body()?.parentsGuide.isNullOrEmpty()) {
-                val categories = response.body()!!.parentsGuide!!
-                val result = mapToResult(categories)
-                cache[imdbId] = result
-                result
-            } else {
-                null
+        val deferred = inFlight.computeIfAbsent(imdbId) {
+            scope.async {
+                try {
+                    val response = api.getParentsGuide(imdbId)
+                    if (response.isSuccessful && !response.body()?.parentsGuide.isNullOrEmpty()) {
+                        val categories = response.body()!!.parentsGuide!!
+                        val result = mapToResult(categories)
+                        synchronized(cacheLock) { cache[imdbId] = result }
+                        result
+                    } else {
+                        null
+                    }
+                } catch (e: Exception) {
+                    Log.e("ParentalGuide", "Failed to fetch parental guide for $imdbId", e)
+                    null
+                } finally {
+                    inFlight.remove(imdbId)
+                }
             }
-        } catch (e: Exception) {
-            Log.e("ParentalGuide", "Failed to fetch parental guide for $imdbId", e)
-            null
         }
+        return deferred.await()
     }
 
     private fun mapToResult(categories: List<ImdbApiParentsGuideCategory>): ParentalGuideResult {

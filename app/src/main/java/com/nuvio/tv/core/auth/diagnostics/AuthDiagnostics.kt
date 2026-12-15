@@ -230,12 +230,34 @@ class AuthDiagnosticsSession(
             Log.d(TAG, "attempt=$attemptId flow=$flowType upload=disabled")
             return Result.success("disabled")
         }
+        if (!shouldUploadReport(status = status, reason = reason, failingEndpoint = failingEndpoint, httpStatus = httpStatus, error = error, hasExceptions = payload.exceptions.isNotEmpty())) {
+            Log.d(TAG, "attempt=$attemptId flow=$flowType status=$status reason=$reason upload=skipped")
+            return Result.success("skipped")
+        }
         val result = repository.submit(payload)
         result.fold(
             onSuccess = { reportId -> Log.d(TAG, "attempt=$attemptId flow=$flowType upload=success reportId=$reportId") },
             onFailure = { uploadError -> Log.w(TAG, "attempt=$attemptId flow=$flowType upload=queued error=${uploadError.javaClass.simpleName}: ${uploadError.message}") }
         )
         return result
+    }
+
+    private fun shouldUploadReport(
+        status: String,
+        reason: String,
+        failingEndpoint: String?,
+        httpStatus: Int?,
+        error: Throwable?,
+        hasExceptions: Boolean
+    ): Boolean {
+        if (flowType != "startup_auth") return true
+        val isHealthyStartupOutcome =
+            error == null &&
+            failingEndpoint == null &&
+            httpStatus == null &&
+            !hasExceptions &&
+            (status == "success" || (status == "signed_out" && reason == "startup_no_refresh_token"))
+        return !isHealthyStartupOutcome
     }
 
     fun isFinished(): Boolean = synchronized(lock) { finished }

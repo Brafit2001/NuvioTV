@@ -42,6 +42,7 @@ internal object PlayerPlaybackNetworking {
      * Fallback OkHttpClient equipped with trust-all SSL configuration for self-signed
      * or untrusted local media servers (e.g. self-signed WebDAV / Plex / Jellyfin).
      */
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     internal val trustAllPlaybackHttpClient: OkHttpClient by lazy {
         val dispatcher = okhttp3.Dispatcher().apply {
             maxRequests = 64
@@ -49,6 +50,7 @@ internal object PlayerPlaybackNetworking {
         }
         OkHttpClient.Builder()
             .dispatcher(dispatcher)
+            .connectionPool(NuvioExoPlayerPerformanceHelper.sharedConnectionPool)
             .dns(IPv4FirstDns())
             .socketFactory(PlaybackSocketFactory)
             .eventListenerFactory(PlaybackConnectionEvents)
@@ -69,6 +71,7 @@ internal object PlayerPlaybackNetworking {
      * Includes an automatic fallback to [trustAllPlaybackHttpClient] if an [SSLException]
      * occurs on self-signed local media servers.
      */
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     internal val playbackHttpClient: OkHttpClient by lazy {
         val dispatcher = okhttp3.Dispatcher().apply {
             maxRequests = 64
@@ -76,6 +79,7 @@ internal object PlayerPlaybackNetworking {
         }
         OkHttpClient.Builder()
             .dispatcher(dispatcher)
+            .connectionPool(NuvioExoPlayerPerformanceHelper.sharedConnectionPool)
             .dns(IPv4FirstDns())
             .socketFactory(PlaybackSocketFactory)
             .eventListenerFactory(PlaybackConnectionEvents)

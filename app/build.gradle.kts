@@ -185,6 +185,7 @@ android {
     productFlavors {
         create("full") {
             dimension = "distribution"
+            proguardFile("proguard-rules-full.pro")
             buildConfigField("boolean", "FEATURE_PLUGINS_ENABLED", "true")
             buildConfigField("boolean", "FEATURE_IN_APP_UPDATES_ENABLED", "true")
             buildConfigField("boolean", "FEATURE_IN_APP_TRAILERS_ENABLED", "true")

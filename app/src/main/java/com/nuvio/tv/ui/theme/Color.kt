@@ -99,6 +99,7 @@ data class NuvioContrastPair(
     val background: Color
 )
 
+@Immutable
 class NuvioColorScheme(
     palette: ThemeColorPalette,
     amoledMode: Boolean = false,

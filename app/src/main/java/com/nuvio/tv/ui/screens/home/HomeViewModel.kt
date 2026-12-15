@@ -503,84 +503,73 @@ class HomeViewModel @Inject constructor(
         }
     }
 
+    private data class ContinueWatchingPrefsBundle(
+        val blurUnwatchedEpisodes: Boolean,
+        val useEpisodeThumbnailsInCw: Boolean,
+        val continueWatchingEnabled: Boolean,
+        val continueWatchingCardStyle: com.nuvio.tv.domain.model.ContinueWatchingCardStyle,
+        val nextUpFromFurthestEpisode: Boolean
+    )
+
     private fun observeBlurUnwatchedEpisodes() {
         viewModelScope.launch {
-            layoutPreferenceDataStore.blurContinueWatchingNextUp
+            var previousUseEpisodeThumbnails: Boolean? = null
+            var previousNextUpFromFurthest: Boolean? = null
+            combine(
+                layoutPreferenceDataStore.blurContinueWatchingNextUp,
+                layoutPreferenceDataStore.useEpisodeThumbnailsInCw,
+                layoutPreferenceDataStore.continueWatchingEnabled,
+                layoutPreferenceDataStore.continueWatchingCardStyle,
+                layoutPreferenceDataStore.nextUpFromFurthestEpisode
+            ) { blurNextUp, useThumbnails, cwEnabled, cardStyle, nextUpFromFurthest ->
+                ContinueWatchingPrefsBundle(
+                    blurUnwatchedEpisodes = blurNextUp,
+                    useEpisodeThumbnailsInCw = useThumbnails,
+                    continueWatchingEnabled = cwEnabled,
+                    continueWatchingCardStyle = cardStyle,
+                    nextUpFromFurthestEpisode = nextUpFromFurthest
+                )
+            }
                 .distinctUntilChanged()
-                .collect { enabled ->
-                    _uiState.update { it.copy(blurUnwatchedEpisodes = enabled) }
+                .collect { prefs ->
+                    _uiState.update {
+                        it.copy(
+                            blurUnwatchedEpisodes = prefs.blurUnwatchedEpisodes,
+                            useEpisodeThumbnailsInCw = prefs.useEpisodeThumbnailsInCw,
+                            continueWatchingEnabled = prefs.continueWatchingEnabled,
+                            continueWatchingCardStyle = prefs.continueWatchingCardStyle
+                        )
+                    }
+                    val thumbnailsChanged = previousUseEpisodeThumbnails != null &&
+                        previousUseEpisodeThumbnails != prefs.useEpisodeThumbnailsInCw
+                    val furthestChanged = previousNextUpFromFurthest != null &&
+                        previousNextUpFromFurthest != prefs.nextUpFromFurthestEpisode
+                    previousUseEpisodeThumbnails = prefs.useEpisodeThumbnailsInCw
+                    previousNextUpFromFurthest = prefs.nextUpFromFurthestEpisode
+                    if (thumbnailsChanged || furthestChanged) {
+                        clearAllCwInMemoryCaches()
+                    }
                 }
         }
         viewModelScope.launch {
-            layoutPreferenceDataStore.useEpisodeThumbnailsInCw
+            var initialCustomPoster = true
+            combine(
+                layoutPreferenceDataStore.customPosterUrlPattern,
+                layoutPreferenceDataStore.customPosterEnabledScreens
+            ) { pattern, screens -> pattern to screens }
                 .distinctUntilChanged()
-                .collect { enabled ->
-                    _uiState.update { it.copy(useEpisodeThumbnailsInCw = enabled) }
-                }
-        }
-        viewModelScope.launch {
-            layoutPreferenceDataStore.continueWatchingEnabled
-                .distinctUntilChanged()
-                .collect { enabled ->
-                    _uiState.update { it.copy(continueWatchingEnabled = enabled) }
-                }
-        }
-        viewModelScope.launch {
-            layoutPreferenceDataStore.continueWatchingCardStyle
-                .distinctUntilChanged()
-                .collect { style ->
-                    _uiState.update { it.copy(continueWatchingCardStyle = style) }
-                }
-        }
-        viewModelScope.launch {
-            var initialPattern = true
-            layoutPreferenceDataStore.customPosterUrlPattern
-                .distinctUntilChanged()
-                .collect { pattern ->
-                    _uiState.update { it.copy(customPosterUrlPattern = pattern) }
-                    if (initialPattern) {
-                        initialPattern = false
+                .collect { (pattern, screens) ->
+                    _uiState.update {
+                        it.copy(
+                            customPosterUrlPattern = pattern,
+                            customPosterEnabledScreens = screens
+                        )
+                    }
+                    if (initialCustomPoster) {
+                        initialCustomPoster = false
                     } else {
                         refreshVisibleCatalogsPipeline(forceReplace = true)
                     }
-                }
-        }
-        viewModelScope.launch {
-            var initialScreens = true
-            layoutPreferenceDataStore.customPosterEnabledScreens
-                .distinctUntilChanged()
-                .collect { screens ->
-                    _uiState.update { it.copy(customPosterEnabledScreens = screens) }
-                    if (initialScreens) {
-                        initialScreens = false
-                    } else {
-                        refreshVisibleCatalogsPipeline(forceReplace = true)
-                    }
-                }
-        }
-        // When "next up from furthest episode" changes, clear CW caches and retrigger pipeline
-        viewModelScope.launch {
-            var initial = true
-            layoutPreferenceDataStore.nextUpFromFurthestEpisode
-                .collect {
-                    if (initial) {
-                        initial = false
-                        return@collect
-                    }
-                    clearAllCwInMemoryCaches()
-                }
-        }
-        // Episode artwork is chosen while enriching, so cached items must be rebuilt when the setting changes.
-        viewModelScope.launch {
-            var initial = true
-            layoutPreferenceDataStore.useEpisodeThumbnailsInCw
-                .distinctUntilChanged()
-                .collect {
-                    if (initial) {
-                        initial = false
-                        return@collect
-                    }
-                    clearAllCwInMemoryCaches()
                 }
         }
     }

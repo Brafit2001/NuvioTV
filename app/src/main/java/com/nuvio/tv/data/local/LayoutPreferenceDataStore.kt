@@ -38,6 +38,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
@@ -67,6 +68,8 @@ class LayoutPreferenceDataStore @Inject constructor(
         factory.get(profileId, FEATURE)
 
     private val gson = Gson()
+    private val stringListType = object : TypeToken<List<String>>() {}.type
+    private val stringMapType = object : TypeToken<Map<String, String>>() {}.type
 
     private val layoutKey = stringPreferencesKey("selected_layout")
     private val hasChosenKey = booleanPreferencesKey("has_chosen_layout")
@@ -135,7 +138,7 @@ class LayoutPreferenceDataStore @Inject constructor(
     private fun <T> profileFlow(extract: (prefs: androidx.datastore.preferences.core.Preferences) -> T): Flow<T> =
         profileManager.activeProfileId.flatMapLatest { pid ->
             factory.get(pid, FEATURE).data.map { prefs -> extract(prefs) }
-        }
+        }.distinctUntilChanged()
 
     private fun Preferences.getStringOrMigrateSet(key: Preferences.Key<String>): String? {
         return try {
@@ -197,34 +200,37 @@ class LayoutPreferenceDataStore @Inject constructor(
 
     val heroCatalogSelection: Flow<String?> = heroCatalogSelections.map { selections ->
         selections.firstOrNull()
-    }
+    }.distinctUntilChanged()
 
     val homeCatalogOrderKeys: Flow<List<String>> = profileManager.activeProfileId.flatMapLatest { pid ->
         val profile = profileManager.profiles.value.find { it.id == pid }
         val usePrimary = profile != null && !profile.isPrimary && profile.usesPrimaryAddons
         val effectivePid = if (usePrimary) 1 else pid
-        factory.get(effectivePid, FEATURE).data.map { prefs ->
-            parseCatalogKeys(prefs.getStringOrMigrateSet(homeCatalogOrderKeysKey))
-        }
-    }
+        factory.get(effectivePid, FEATURE).data
+            .map { prefs -> prefs.getStringOrMigrateSet(homeCatalogOrderKeysKey) }
+            .distinctUntilChanged()
+            .map { parseCatalogKeys(it) }
+    }.distinctUntilChanged()
 
     val disabledHomeCatalogKeys: Flow<List<String>> = profileManager.activeProfileId.flatMapLatest { pid ->
         val profile = profileManager.profiles.value.find { it.id == pid }
         val usePrimary = profile != null && !profile.isPrimary && profile.usesPrimaryAddons
         val effectivePid = if (usePrimary) 1 else pid
-        factory.get(effectivePid, FEATURE).data.map { prefs ->
-            parseCatalogKeys(prefs.getStringOrMigrateSet(disabledHomeCatalogKeysKey))
-        }
-    }
+        factory.get(effectivePid, FEATURE).data
+            .map { prefs -> prefs.getStringOrMigrateSet(disabledHomeCatalogKeysKey) }
+            .distinctUntilChanged()
+            .map { parseCatalogKeys(it) }
+    }.distinctUntilChanged()
 
     val customCatalogTitles: Flow<Map<String, String>> = profileManager.activeProfileId.flatMapLatest { pid ->
         val profile = profileManager.profiles.value.find { it.id == pid }
         val usePrimary = profile != null && !profile.isPrimary && profile.usesPrimaryAddons
         val effectivePid = if (usePrimary) 1 else pid
-        factory.get(effectivePid, FEATURE).data.map { prefs ->
-            parseCustomTitles(prefs.getStringOrMigrateSet(customCatalogTitlesKey))
-        }
-    }
+        factory.get(effectivePid, FEATURE).data
+            .map { prefs -> prefs.getStringOrMigrateSet(customCatalogTitlesKey) }
+            .distinctUntilChanged()
+            .map { parseCustomTitles(it) }
+    }.distinctUntilChanged()
 
     val sidebarCollapsedByDefault: Flow<Boolean> = profileFlow { prefs ->
         prefs[sidebarCollapsedKey] ?: false
@@ -346,7 +352,7 @@ class LayoutPreferenceDataStore @Inject constructor(
     }
 
     fun randomEpisodeEnabledForProfile(profileId: Int): Flow<Boolean> =
-        factory.get(profileId, FEATURE).data.map { it[randomEpisodeEnabledKey] ?: false }
+        factory.get(profileId, FEATURE).data.map { it[randomEpisodeEnabledKey] ?: false }.distinctUntilChanged()
 
     val startupSplashEnabled: Flow<Boolean> = profileFlow { prefs ->
         prefs[startupSplashEnabledKey] ?: true
@@ -856,8 +862,7 @@ class LayoutPreferenceDataStore @Inject constructor(
     private fun parseCatalogKeys(json: String?): List<String> {
         if (json.isNullOrBlank()) return emptyList()
         return try {
-            val type = object : TypeToken<List<String>>() {}.type
-            val parsed = gson.fromJson<List<String>>(json, type).orEmpty()
+            val parsed = gson.fromJson<List<String>>(json, stringListType).orEmpty()
             normalizeCatalogOrderKeys(parsed)
         } catch (_: Exception) {
             emptyList()
@@ -875,8 +880,7 @@ class LayoutPreferenceDataStore @Inject constructor(
     private fun parseCustomTitles(json: String?): Map<String, String> {
         if (json.isNullOrBlank()) return emptyMap()
         return try {
-            val type = object : TypeToken<Map<String, String>>() {}.type
-            gson.fromJson<Map<String, String>>(json, type).orEmpty()
+            gson.fromJson<Map<String, String>>(json, stringMapType).orEmpty()
         } catch (_: Exception) {
             emptyMap()
         }

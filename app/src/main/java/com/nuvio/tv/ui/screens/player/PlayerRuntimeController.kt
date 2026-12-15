@@ -176,6 +176,10 @@ class PlayerRuntimeController(
 
     internal val navigationArgs = PlayerNavigationArgs.from(savedStateHandle)
     internal val initialStreamUrl: String = navigationArgs.streamUrl
+    internal var movieAudio = savedStateHandle.get<String>("requestedAudio")?.takeIf { it.isNotBlank() }?.let {
+        MovieAudioRequest(it, MovieAudioFallbacks.take(initialStreamUrl, profileId, it))
+    }
+    internal var lastSavedAudio: Pair<String, String?>? = null
     internal val title: String = navigationArgs.title
     internal val streamName: String? = navigationArgs.streamName
     internal val year: String? = navigationArgs.year
@@ -344,6 +348,9 @@ class PlayerRuntimeController(
     internal val _playbackTimeline = MutableStateFlow(PlaybackTimelineState())
     val playbackTimeline: StateFlow<PlaybackTimelineState> = _playbackTimeline.asStateFlow()
 
+    internal val _torrentStats = MutableStateFlow(TorrentStatsUiState())
+    val torrentStats: StateFlow<TorrentStatsUiState> = _torrentStats.asStateFlow()
+
     internal val liveWatchClock = LivePlaybackWatchClock()
     internal var livePlaybackLatched: Boolean = false
     internal var mpvDurationGrowth = LivePlaybackUiPolicy.DurationGrowth()
@@ -446,12 +453,8 @@ class PlayerRuntimeController(
     internal var activeSidecarGeneration: Long = 0L // AutoSync hook
     internal var activeSidecarSubtitleKey: String? = null
     internal var sidecarTimedCues: List<androidx.media3.extractor.text.CuesWithTiming> = emptyList()
-        set(value) {
-            field = value
-            subtitleCueTracker.setPrescannedTexts(
-                value.flatMap { it.cues }.mapNotNull { it.text?.toString()?.takeIf(String::isNotBlank) }
-            )
-        }
+    internal var sidecarCueIndex: SidecarCueIndex = SidecarCueIndex.EMPTY
+    internal var sidecarPrescanJob: Job? = null
     internal var lastSidecarCueSignature: Long? = null
     internal var exoSubtitleViewRef: WeakReference<androidx.media3.ui.SubtitleView>? = null
     /** Cancels previous TEXT-track bounce jobs when subtitle delay is adjusted repeatedly. */

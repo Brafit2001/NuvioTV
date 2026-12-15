@@ -45,6 +45,16 @@ class TrackPreferenceDataStore @Inject constructor(
     private fun floatKey(field: String, id: String) =
         floatPreferencesKey("$field|$id")
 
+    suspend fun saveResumeAudio(profileId: Int, videoId: String, language: String?) {
+        val audioKey = key("resume_audio", videoId)
+        factory.get(profileId, FEATURE).edit { prefs ->
+            if (language == null) prefs.remove(audioKey) else prefs[audioKey] = language
+        }
+    }
+
+    suspend fun resumeAudio(profileId: Int, videoId: String): String? =
+        factory.get(profileId, FEATURE).data.first()[key("resume_audio", videoId)]
+
     suspend fun save(contentId: String, pref: PersistedTrackPreference) {
         store().edit { prefs ->
             fun set(field: String, value: String?) {

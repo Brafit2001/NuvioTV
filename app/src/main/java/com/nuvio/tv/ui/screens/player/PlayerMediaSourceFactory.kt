@@ -83,7 +83,35 @@ internal class PlayerMediaSourceFactory(private val context: Context) {
         else -> context.getString(R.string.diag_value_off)
     }
 
+    @Volatile private var prewarmedVodCacheMaxBytes: Long = -1L
+    @Volatile private var prewarmedVodCacheKey: Pair<VodCacheSizeMode, Int>? = null
+
+    /**
+     * Pre-warms VOD [SimpleCache] and computes disk headroom off the Main thread so
+     * [createMediaSource] does not perform disk/SQLite I/O on the Main thread.
+     */
+    suspend fun prewarmVodCache() = withContext(Dispatchers.IO) {
+        if (!ENABLE_VOD_CACHE || !vodCacheEnabled || isVodCacheDisabled) return@withContext
+        val key = vodCacheSizeMode to vodCacheSizeMb
+        val maxBytes = resolveVodCacheMaxBytes()
+        prewarmedVodCacheMaxBytes = maxBytes
+        prewarmedVodCacheKey = key
+        if (maxBytes > 0L) {
+            obtainVodCache(context, maxBytes)
+        }
+    }
+
+    fun prewarmVodCacheAsync() {
+        if (!ENABLE_VOD_CACHE || !vodCacheEnabled || isVodCacheDisabled) return
+        vodCacheMaintenanceScope.launch {
+            prewarmVodCache()
+        }
+    }
+
     // Distinguishes an empty cache from one holding data the seek did not read.
+    suspend fun vodCacheBytesForKeyOffMain(cacheKey: String?, url: String?): Long =
+        withContext(Dispatchers.IO) { vodCacheBytesForKey(cacheKey, url) }
+
     fun vodCacheBytesForKey(cacheKey: String?, url: String?): Long {
         val key = cacheKey?.takeIf { it.isNotBlank() }
             ?: url?.takeIf { it.isNotBlank() }
@@ -266,11 +294,19 @@ internal class PlayerMediaSourceFactory(private val context: Context) {
         currentVodCacheResolvedUrl = null
         vodCacheEvictor?.resetTrimAnchor()
         // Size the cache only when used; 0 means off or not enough free space (skip, stream direct).
-        val vodCacheMaxBytes = if (useVodCache && !isVodCacheDisabled) resolveVodCacheMaxBytes() else 0L
+        // Prefer the off-Main prewarmed cache/cap to avoid disk/SQLite I/O on the Main thread.
+        val existingCache = sharedSimpleCache
+        val key = vodCacheSizeMode to vodCacheSizeMb
+        val vodCacheMaxBytes = when {
+            !useVodCache || isVodCacheDisabled -> 0L
+            existingCache != null && configuredVodCacheMaxBytes > 0L -> configuredVodCacheMaxBytes
+            prewarmedVodCacheKey == key && prewarmedVodCacheMaxBytes >= 0L -> prewarmedVodCacheMaxBytes
+            else -> resolveVodCacheMaxBytes()
+        }
         val vodCacheActive = vodCacheMaxBytes > 0L
 
         val cachedProgressiveFactory: DataSource.Factory = if (vodCacheActive) {
-            val cache = obtainVodCache(context, vodCacheMaxBytes)
+            val cache = existingCache ?: obtainVodCache(context, vodCacheMaxBytes)
             if (cache != null) {
                 currentVodCacheActive = true
                 buildVodCacheDataSourceFactory(progressiveUpstreamFactory, cache)
@@ -462,7 +498,8 @@ internal class PlayerMediaSourceFactory(private val context: Context) {
             }
         }
 
-        private fun cacheProbeInfo(url: String, headers: Map<String, String>, contentLength: Long, acceptsRanges: Boolean) {
+        @JvmStatic
+        internal fun cacheProbeInfo(url: String, headers: Map<String, String>, contentLength: Long, acceptsRanges: Boolean) {
             val sanitizedHeaders = sanitizeHeaders(headers)
             val cacheKey = buildMimeProbeCacheKey(url, sanitizedHeaders)
             synchronized(probeInfoCache) {
@@ -939,6 +976,21 @@ internal class PlayerMediaSourceFactory(private val context: Context) {
                     PlayerPlaybackNetworking.playbackHttpClient.newCall(requestBuilder.build()).execute().use { response ->
                         if (!response.isSuccessful && response.code !in 200..308) {
                             return@use null
+                        }
+
+                        val contentRangeTotal = response.header("Content-Range")
+                            ?.substringAfter('/', missingDelimiterValue = "")
+                            ?.trim()
+                            ?.toLongOrNull()
+                        val probedContentLength = contentRangeTotal
+                            ?: response.header("Content-Length")?.toLongOrNull()
+                            ?: -1L
+                        val acceptRangesHeader = response.header("Accept-Ranges")
+                        val acceptsRanges = response.code == 206 ||
+                            (acceptRangesHeader != null && !acceptRangesHeader.equals("none", ignoreCase = true)) ||
+                            (method == "HEAD" && acceptRangesHeader == null)
+                        if (probedContentLength > 0L || acceptRangesHeader != null) {
+                            cacheProbeInfo(url, sanitizedHeaders, probedContentLength.coerceAtLeast(0L), acceptsRanges)
                         }
 
                         val finalUrl = response.request.url.toString()

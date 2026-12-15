@@ -122,7 +122,7 @@ class WatchedItemsPreferences @Inject constructor(
                     item.season == season &&
                     item.episode == episode
             }
-        }
+        }.distinctUntilChanged()
     }
 
     fun getWatchedEpisodesForContent(
@@ -133,14 +133,14 @@ class WatchedItemsPreferences @Inject constructor(
             items.filter { it.contentId == contentId && it.season != null && it.episode != null }
                 .map { it.season!! to it.episode!! }
                 .toSet()
-        }
+        }.distinctUntilChanged()
     }
 
     fun getWatchedEpisodesWithTimestamps(contentId: String): Flow<Map<Pair<Int, Int>, Long>> {
         return allItems.map { items ->
             items.filter { it.contentId == contentId && it.season != null && it.episode != null }
                 .associate { (it.season!! to it.episode!!) to it.watchedAt }
-        }
+        }.distinctUntilChanged()
     }
 
     suspend fun markAsWatched(

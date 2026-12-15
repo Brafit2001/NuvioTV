@@ -170,6 +170,7 @@ internal fun ModernHomeRowsList(
         verticalRowListState,
         density,
         useLandscapePosters,
+        alwaysShowLandscapeClearlogo,
         effectiveExpandEnabled,
         portraitCatalogCardWidth,
         portraitCatalogCardHeight,
@@ -190,7 +191,14 @@ internal fun ModernHomeRowsList(
                             .getOrNull(lastVisibleRowIndex + rowOffset) ?: continue
                         for (i in 0 until minOf(prefetchItemsPerRow, row.items.list.size)) {
                             val item = row.items.list[i]
-                            val url = item.imageUrl ?: continue
+                            if (item.payload is ModernPayload.ContinueWatching) continue
+                            val url = if (useLandscapePosters && alwaysShowLandscapeClearlogo && item.payload is ModernPayload.Catalog) {
+                                item.heroPreview.frozenBackdropUrl
+                                    ?: item.heroPreview.backdrop
+                                    ?: item.heroPreview.poster
+                            } else {
+                                item.imageUrl ?: item.heroPreview.poster ?: item.heroPreview.backdrop
+                            } ?: continue
                             val metrics = item.catalogCardRequestMetrics(
                                 useLandscapePosters = useLandscapePosters,
                                 portraitCardWidth = portraitCatalogCardWidth,
@@ -199,10 +207,9 @@ internal fun ModernHomeRowsList(
                                 landscapeCardHeight = landscapeCatalogCardHeight,
                                 expandEnabled = effectiveExpandEnabled
                             )
-                            val wPx = with(density) { metrics.width.roundToPx() }
-                            val hPx = with(density) { metrics.height.roundToPx() }
-                            if (wPx <= 0 || hPx <= 0) continue
-                            val cacheKey = "${url}_${wPx}x${hPx}"
+                            val wPx = with(density) { metrics.width.roundToPx() }.coerceAtLeast(1)
+                            val hPx = with(density) { metrics.height.roundToPx() }.coerceAtLeast(1)
+                            val cacheKey = catalogPosterMemoryCacheKey(url, wPx, hPx)
                             if (verticalPrefetchImageLoader.memoryCache?.get(MemoryCache.Key(cacheKey)) != null) continue
                             verticalPrefetchImageLoader.enqueue(
                                 ImageRequest.Builder(context)
@@ -273,6 +280,15 @@ internal fun ModernHomeRowsList(
         rememberPlaceholderShimmerOffsetState(label = "sharedRowShimmer")
     } else {
         null
+    }
+
+    val uniqueRowKeys = remember(carouselRows) {
+        val seen = HashMap<String, Int>(carouselRows.list.size)
+        carouselRows.list.map { row ->
+            val count = seen[row.key] ?: 0
+            seen[row.key] = count + 1
+            if (count == 0) row.key else "${row.key}#dup$count"
+        }
     }
 
     CompositionLocalProvider(
@@ -368,8 +384,14 @@ internal fun ModernHomeRowsList(
         ) {
             itemsIndexed(
                 items = carouselRows.list,
-                key = { index, row -> "${row.key}_$index" },
-                contentType = { _, row -> row.apiType ?: "modern_home_row" }
+                key = { index, _ -> uniqueRowKeys[index] },
+                contentType = { _, row ->
+                    if (row.key == MODERN_CONTINUE_WATCHING_ROW_KEY || row.key == MODERN_UPCOMING_ROW_KEY) {
+                        "cw_row"
+                    } else {
+                        "catalog_row"
+                    }
+                }
             ) { _, row ->
                 val stableOnContinueWatchingOptions = remember(onContinueWatchingOptions) {
                     { item: ContinueWatchingItem -> onContinueWatchingOptions(item) }

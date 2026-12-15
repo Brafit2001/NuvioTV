@@ -9,7 +9,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -25,7 +24,12 @@ class ImdbEpisodeRatingsRepository @Inject constructor(
 
     private val tag = "ImdbEpisodeRatingsRepo"
     private val cacheTtlMs = 30L * 60L * 1000L
-    private val cache = ConcurrentHashMap<String, CacheEntry>()
+    private val maxCacheEntries = 128
+    private val cacheLock = Any()
+    private val cache = object : LinkedHashMap<String, CacheEntry>(maxCacheEntries, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean =
+            size > maxCacheEntries
+    }
     private val inFlight = mutableMapOf<String, kotlinx.coroutines.Deferred<Map<Pair<Int, Int>, Double>>>()
     private val inFlightMutex = Mutex()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -47,9 +51,11 @@ class ImdbEpisodeRatingsRepository @Inject constructor(
         }
 
         val now = System.currentTimeMillis()
-        cache[cacheKey]?.let { cached ->
-            if (cached.expiresAtMs > now) return cached.ratings
-            cache.remove(cacheKey)
+        synchronized(cacheLock) {
+            cache[cacheKey]?.let { cached ->
+                if (cached.expiresAtMs > now) return cached.ratings
+                cache.remove(cacheKey)
+            }
         }
 
         val deferred = inFlightMutex.withLock {
@@ -59,10 +65,12 @@ class ImdbEpisodeRatingsRepository @Inject constructor(
                         imdbId = normalizedImdbId,
                         tmdbId = normalizedTmdbId
                     ).also { result ->
-                        cache[cacheKey] = CacheEntry(
-                            ratings = result,
-                            expiresAtMs = System.currentTimeMillis() + cacheTtlMs
-                        )
+                        synchronized(cacheLock) {
+                            cache[cacheKey] = CacheEntry(
+                                ratings = result,
+                                expiresAtMs = System.currentTimeMillis() + cacheTtlMs
+                            )
+                        }
                     }
                 } finally {
                     inFlightMutex.withLock {

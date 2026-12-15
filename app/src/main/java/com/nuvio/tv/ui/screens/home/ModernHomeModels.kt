@@ -257,6 +257,13 @@ internal fun ModernCarouselItem.catalogCardMetrics(
     }
 }
 
+internal fun catalogPosterMemoryCacheKey(
+    url: String,
+    widthPx: Int,
+    heightPx: Int,
+    revalidationKey: Int = 0
+): String = "${url}_${widthPx}x${heightPx}_v$revalidationKey"
+
 internal fun ModernCarouselItem.catalogCardRequestMetrics(
     useLandscapePosters: Boolean,
     portraitCardWidth: androidx.compose.ui.unit.Dp,
@@ -640,17 +647,23 @@ internal fun extractYearOrRange(releaseInfo: String?): String? {
 private var cachedDateFormatLocale: java.util.Locale? = null
 @Volatile
 private var cachedDateFormatPattern: String? = null
+private val cachedReleaseDateFormatter = ThreadLocal<Pair<String, java.text.SimpleDateFormat>>()
 
 internal fun extractYearText(type: ContentType, releaseInfo: String?, released: String?, showFullDate: Boolean = true): String? {
     if (showFullDate && type == ContentType.MOVIE) {
-        val full = released
-            ?.let {
-                // Try OffsetDateTime first (addon format: "2024-03-15T00:00:00.000Z"),
-                // then LocalDate (TMDB collection format: "2024-03-15"). (#2516)
-                runCatching { java.time.OffsetDateTime.parse(it).toLocalDate() }.getOrNull()
-                    ?: runCatching { java.time.LocalDate.parse(it) }.getOrNull()
+        val full = released?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { raw ->
+                // Check for 'T' before choosing parser so YYYY-MM-DD parses directly with
+                // LocalDate without throwing DateTimeParseException on OffsetDateTime. (#2516)
+                if (raw.contains('T')) {
+                    runCatching { java.time.OffsetDateTime.parse(raw).toLocalDate() }.getOrNull()
+                        ?: runCatching { java.time.LocalDate.parse(raw.substringBefore('T')) }.getOrNull()
+                } else {
+                    runCatching { java.time.LocalDate.parse(raw) }.getOrNull()
+                        ?: runCatching { java.time.OffsetDateTime.parse(raw).toLocalDate() }.getOrNull()
+                }
             }
-            ?.let {
+            ?.let { localDate ->
                 val locale = java.util.Locale.getDefault()
                 val pattern = if (locale == cachedDateFormatLocale && cachedDateFormatPattern != null) {
                     cachedDateFormatPattern!!
@@ -660,13 +673,23 @@ internal fun extractYearText(type: ContentType, releaseInfo: String?, released: 
                         cachedDateFormatLocale = locale
                     }
                 }
+                val cacheKey = "${locale.toLanguageTag()}|$pattern"
+                val existing = cachedReleaseDateFormatter.get()
+                val formatter = if (existing != null && existing.first == cacheKey) {
+                    existing.second
+                } else {
+                    java.text.SimpleDateFormat(pattern, locale).also { created ->
+                        cachedReleaseDateFormatter.set(cacheKey to created)
+                    }
+                }
                 // Use SimpleDateFormat (not DateTimeFormatter) to match the Details
                 // page formatting. DateTimeFormatter.ofPattern interprets MMMM as
                 // the standalone month form in some locales (e.g. Polish "czerwiec"
                 // instead of the genitive "czerwca" used in full dates), while
                 // SimpleDateFormat uses the inflected form expected in date context.
-                java.text.SimpleDateFormat(pattern, locale)
-                    .format(java.util.Date(it.atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()))
+                formatter.format(
+                    java.util.Date(localDate.atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli())
+                )
             }
         if (full != null) return full
     }

@@ -143,7 +143,7 @@ internal fun PlayerRuntimeController.clearServerSubtitle() {
     restartServerStream(R.string.servers_subtitle_switch_failed) { url -> serverPlayback.switchSubtitle(url, null) }
 }
 
-private fun PlayerRuntimeController.switchServerAudio(index: Int) {
+internal fun PlayerRuntimeController.switchServerAudio(index: Int) {
     if (_uiState.value.serverAudioTracks.any { it.isSelected && it.index == index }) return
     restartServerStream(R.string.servers_audio_switch_failed) { url -> serverPlayback.switchAudio(url, index) }
 }
@@ -192,7 +192,8 @@ private fun PlayerRuntimeController.refreshServerTracks() {
             isServerStream = reportedServerUrl != null
         )
     }
-    if (!serverAudioChosenByUser) applyPreferredServerAudio(audioTracks)
+    if (movieAudio != null) verifyMovieAudio()
+    else if (!serverAudioChosenByUser) applyPreferredServerAudio(audioTracks)
 }
 
 private fun ServerTrack.toTrackInfo() = TrackInfo(index = index, name = label, language = language, isSelected = selected)

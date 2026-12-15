@@ -2,6 +2,8 @@ package com.nuvio.tv.ui.screens.player
 
 import android.os.SystemClock
 import android.util.Log
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -49,36 +51,74 @@ internal fun PlayerRuntimeController.preparePlaybackBeforeStart(
             message = context.getString(com.nuvio.tv.R.string.player_loading_preparing)
         )
         refreshScrobbleItem()
-        if (persistedTrackPreference == null) {
-            contentId?.let { id ->
-                val loaded = trackPreferenceDataStore.load(id)?.toTrackPreference()
+        val shouldLoadTrackPref = persistedTrackPreference == null
+        val contentIdForPrefs = contentId?.takeIf { it.isNotBlank() }
+        val videoIdForDelay = currentVideoId?.takeIf { it.isNotBlank() }
+        val partyPositionMs = partyResumePositionMs()
+        if (partyPositionMs != null) {
+            pendingResumeProgress = null
+            _uiState.update { it.copy(pendingSeekPosition = partyPositionMs) }
+        } else if (loadSavedProgress) {
+            recordLoadingDiagnosticEvent(
+                phase = "loading_saved_progress",
+                message = context.getString(com.nuvio.tv.R.string.player_loading_preparing)
+            )
+        }
+
+        // Parallelize independent DataStore/DB startup reads to minimize TTFF.
+        val (loadedTrackPref, savedDelayMs, savedPlaybackSpeed) = coroutineScope {
+            val trackPrefDef = if (shouldLoadTrackPref && contentId != null) {
+                async { trackPreferenceDataStore.load(contentId)?.toTrackPreference() }
+            } else {
+                null
+            }
+            val delayDef = if (shouldLoadTrackPref && videoIdForDelay != null) {
+                async { trackPreferenceDataStore.loadSubtitleDelayMs(videoIdForDelay) }
+            } else {
+                null
+            }
+            val speedDef = if (contentIdForPrefs != null) {
+                async { trackPreferenceDataStore.loadPlaybackSpeed(contentIdForPrefs) }
+            } else {
+                null
+            }
+            val progressDef = if (partyPositionMs == null && loadSavedProgress) {
+                async { loadSavedProgressSuspend(currentSeason, currentEpisode) }
+            } else {
+                null
+            }
+            progressDef?.await()
+            Triple(trackPrefDef?.await(), delayDef?.await(), speedDef?.await())
+        }
+
+        if (shouldLoadTrackPref) {
+            if (contentId != null) {
                 logSwitchTrace(
                     stage = "track-pref-load",
-                    message = "contentId=$id loadedAudio=${loaded?.audio?.language}/${loaded?.audio?.name} " +
-                        "loadedSubtitle=${loaded?.subtitle?.javaClass?.simpleName ?: "none"}"
+                    message = "contentId=$contentId loadedAudio=${loadedTrackPref?.audio?.language}/${loadedTrackPref?.audio?.name} " +
+                        "loadedSubtitle=${loadedTrackPref?.subtitle?.javaClass?.simpleName ?: "none"}"
                 )
                 Log.d(
                     PlayerRuntimeController.TAG,
-                    "TRACK_PREF load: contentId=$id S${currentSeason}E${currentEpisode} " +
-                        "result=${if (loaded == null) "null (no saved preference)" else "audio=${loaded.audio?.language}/${loaded.audio?.name} subtitle=${loaded.subtitle?.javaClass?.simpleName}"}"
+                    "TRACK_PREF load: contentId=$contentId S${currentSeason}E${currentEpisode} " +
+                        "result=${if (loadedTrackPref == null) "null (no saved preference)" else "audio=${loadedTrackPref.audio?.language}/${loadedTrackPref.audio?.name} subtitle=${loadedTrackPref.subtitle?.javaClass?.simpleName}"}"
                 )
-                persistedTrackPreference = loaded
-                loadedTrackPreference = loaded
-            } ?: Log.d(PlayerRuntimeController.TAG, "TRACK_PREF load: skipped (contentId is null)")
+                persistedTrackPreference = if (movieAudio != null) loadedTrackPref?.copy(audio = null) else loadedTrackPref
+                loadedTrackPreference = loadedTrackPref
+            } else {
+                Log.d(PlayerRuntimeController.TAG, "TRACK_PREF load: skipped (contentId is null)")
+            }
             // Subtitle delay is keyed per-videoId, so it is loaded separately
             // from the track selection above. This happens before
             // initializePlayer() because the renderers factory snapshots
             // subtitleDelayUs from _uiState.value.subtitleDelayMs on build.
-            currentVideoId?.takeIf { it.isNotBlank() }?.let { vid ->
-                val savedDelayMs = trackPreferenceDataStore.loadSubtitleDelayMs(vid)
-                if (savedDelayMs != null && savedDelayMs != 0) {
-                    subtitleDelayUs.set(savedDelayMs.toLong() * 1000L)
-                    _uiState.update { it.copy(subtitleDelayMs = savedDelayMs) }
-                    Log.d(
-                        PlayerRuntimeController.TAG,
-                        "TRACK_PREF load: restored subtitleDelayMs=$savedDelayMs for videoId=$vid"
-                    )
-                }
+            if (videoIdForDelay != null && savedDelayMs != null && savedDelayMs != 0) {
+                subtitleDelayUs.set(savedDelayMs.toLong() * 1000L)
+                _uiState.update { it.copy(subtitleDelayMs = savedDelayMs) }
+                Log.d(
+                    PlayerRuntimeController.TAG,
+                    "TRACK_PREF load: restored subtitleDelayMs=$savedDelayMs for videoId=$videoIdForDelay"
+                )
             }
         } else {
             Log.d(
@@ -94,26 +134,8 @@ internal fun PlayerRuntimeController.preparePlaybackBeforeStart(
                     "subtitle=${persistedTrackPreference?.subtitle?.javaClass?.simpleName ?: "none"}"
             )
         }
-        contentId?.takeIf { it.isNotBlank() }?.let { id ->
-            trackPreferenceDataStore.loadPlaybackSpeed(id)?.let { speed ->
-                _uiState.update { it.copy(playbackSpeed = speed) }
-            }
-        }
-        // Load saved watch progress BEFORE player init.
-        // This eliminates the race condition where ExoPlayer's STATE_READY
-        // callback fired before the DB read completed, causing the resume
-        // seek to be silently skipped — the player would start from 0:00
-        // or hang in buffering after a late seek.
-        val partyPositionMs = partyResumePositionMs()
-        if (partyPositionMs != null) {
-            pendingResumeProgress = null
-            _uiState.update { it.copy(pendingSeekPosition = partyPositionMs) }
-        } else if (loadSavedProgress) {
-            recordLoadingDiagnosticEvent(
-                phase = "loading_saved_progress",
-                message = context.getString(com.nuvio.tv.R.string.player_loading_preparing)
-            )
-            loadSavedProgressSuspend(currentSeason, currentEpisode)
+        if (savedPlaybackSpeed != null) {
+            _uiState.update { it.copy(playbackSpeed = savedPlaybackSpeed) }
         }
         recordLoadingDiagnosticEvent(
             phase = "initializing_player",

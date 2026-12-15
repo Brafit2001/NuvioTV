@@ -145,7 +145,8 @@ fun GridContinueWatchingSection(
                         is ContinueWatchingItem.NextUp ->
                             "nextup_${item.info.contentId}_${item.info.videoId}_${item.info.season}_${item.info.episode}"
                     }
-                }
+                },
+                contentType = { _, _ -> "cw_card" }
             ) { index, progress ->
                 val requester = focusRequesters.getOrPut(index) { FocusRequester() }
                 val focusModifier = Modifier.focusRequester(requester)

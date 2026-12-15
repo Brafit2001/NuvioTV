@@ -754,40 +754,63 @@ object FrameRateUtils {
         }.getOrDefault(false)
     }
 
+    private const val MOOV_SCAN_CHUNK_BYTES = 65_536
+
+    private fun scanRangeForMoovAtom(
+        raf: java.io.RandomAccessFile,
+        startOffset: Long,
+        length: Long,
+        buffer: ByteArray
+    ): Boolean {
+        if (length < 4L) return false
+        raf.seek(startOffset)
+        var remaining = length
+        var carry = 0
+        while (remaining > 0L) {
+            val toRead = minOf(remaining, (buffer.size - carry).toLong()).toInt()
+            val n = raf.read(buffer, carry, toRead)
+            if (n <= 0) break
+            val validLen = carry + n
+            for (i in 0 until validLen - 3) {
+                if (buffer[i] == 0x6d.toByte() &&
+                    buffer[i + 1] == 0x6f.toByte() &&
+                    buffer[i + 2] == 0x6f.toByte() &&
+                    buffer[i + 3] == 0x76.toByte()
+                ) {
+                    return true
+                }
+            }
+            remaining -= n
+            // Carry over the last 3 bytes in case "moov" spans a 64 KB chunk boundary.
+            if (validLen >= 3) {
+                buffer[0] = buffer[validLen - 3]
+                buffer[1] = buffer[validLen - 2]
+                buffer[2] = buffer[validLen - 1]
+                carry = 3
+            } else {
+                carry = validLen
+            }
+        }
+        return false
+    }
+
     internal fun hasMoovAtom(file: java.io.File): Boolean {
         if (!file.exists() || file.length() < 8) return false
         val fileLength = file.length()
         return runCatching {
             java.io.RandomAccessFile(file, "r").use { raf ->
+                val buffer = ByteArray(MOOV_SCAN_CHUNK_BYTES + 3)
                 // Check head (first 4 MB)
-                val headLen = fileLength.coerceAtMost(4_194_304L).toInt()
-                val headBytes = ByteArray(headLen)
-                raf.seek(0L)
-                raf.readFully(headBytes)
-                for (i in 0 until headBytes.size - 3) {
-                    if (headBytes[i] == 0x6d.toByte() &&
-                        headBytes[i + 1] == 0x6f.toByte() &&
-                        headBytes[i + 2] == 0x6f.toByte() &&
-                        headBytes[i + 3] == 0x76.toByte()
-                    ) {
-                        return@use true
-                    }
+                val headLen = fileLength.coerceAtMost(4_194_304L)
+                if (scanRangeForMoovAtom(raf, 0L, headLen, buffer)) {
+                    return@use true
                 }
 
                 // Check tail (last 32 MB) if file is larger than 4 MB
                 if (fileLength > 4_194_304L) {
-                    val tailSize = (fileLength - 4_194_304L).coerceAtMost(33_554_432L).toInt()
-                    val tailBytes = ByteArray(tailSize)
-                    raf.seek(fileLength - tailSize)
-                    raf.readFully(tailBytes)
-                    for (i in 0 until tailBytes.size - 3) {
-                        if (tailBytes[i] == 0x6d.toByte() &&
-                            tailBytes[i + 1] == 0x6f.toByte() &&
-                            tailBytes[i + 2] == 0x6f.toByte() &&
-                            tailBytes[i + 3] == 0x76.toByte()
-                        ) {
-                            return@use true
-                        }
+                    val tailSize = (fileLength - 4_194_304L).coerceAtMost(33_554_432L)
+                    if (scanRangeForMoovAtom(raf, fileLength - tailSize, tailSize, buffer)) {
+                        return@use true
                     }
                 }
                 false

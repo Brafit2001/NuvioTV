@@ -48,8 +48,9 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
         initialized = true
     }
 
-    fun setMedia(url: String, headers: Map<String, String>, startPositionMs: Long = 0L) {
+    fun setMedia(url: String, headers: Map<String, String>, startPositionMs: Long = 0L, startPaused: Boolean = false) {
         ensureInitialized()
+        if (startPaused) setPaused(true)
         val requestKey = buildMediaRequestKey(url = url, headers = headers) +
             "#start=${startPositionMs.coerceAtLeast(0L)}"
         if (hasQueuedInitialMedia && requestKey == lastMediaRequestKey) {

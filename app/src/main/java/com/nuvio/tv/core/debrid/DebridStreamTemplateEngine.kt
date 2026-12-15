@@ -7,54 +7,122 @@ import kotlin.math.abs
 
 internal data class DebridTemplateBytes(val value: Long)
 
+private val WHITESPACE_REGEX = Regex("\\s+")
+private const val TEMPLATE_CACHE_MAX_ENTRIES = 64
+
+private sealed interface TemplateNode {
+    data class Literal(val text: String) : TemplateNode
+    data class FieldExpr(val fieldName: String, val transforms: List<ParsedTransform>) : TemplateNode
+    data class ConditionalExpr(
+        val orGroups: List<List<ParsedCondition>>,
+        val trueBranch: List<TemplateNode>,
+        val falseBranch: List<TemplateNode>
+    ) : TemplateNode
+}
+
+private data class ParsedCondition(
+    val fieldName: String,
+    val ops: List<ParsedConditionOp>
+)
+
+private sealed interface ParsedConditionOp {
+    data object Exists : ParsedConditionOp
+    data object IsTrue : ParsedConditionOp
+    data object IsFalse : ParsedConditionOp
+    data class Contains(val target: String) : ParsedConditionOp
+    data class Equals(val target: String) : ParsedConditionOp
+    data class Gte(val target: Double?) : ParsedConditionOp
+    data class Lte(val target: Double?) : ParsedConditionOp
+    data class Gt(val target: Double?) : ParsedConditionOp
+    data class Lt(val target: Double?) : ParsedConditionOp
+}
+
+private sealed interface ParsedTransform {
+    data object Title : ParsedTransform
+    data object Lower : ParsedTransform
+    data object Upper : ParsedTransform
+    data object Bytes : ParsedTransform
+    data object Time : ParsedTransform
+    data class Join(val separator: String) : ParsedTransform
+    data class Replace(val from: String, val to: String) : ParsedTransform
+    data object NoOp : ParsedTransform
+}
+
 @Singleton
 class DebridStreamTemplateEngine @Inject constructor() {
+    private val compiledCache = object : LinkedHashMap<String, List<TemplateNode>>(TEMPLATE_CACHE_MAX_ENTRIES + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<TemplateNode>>?): Boolean {
+            return size > TEMPLATE_CACHE_MAX_ENTRIES
+        }
+    }
+
     fun render(template: String, values: Map<String, Any?>): String {
         if (template.isEmpty()) return ""
-        val out = StringBuilder()
+        val nodes = getOrCompile(template)
+        return renderNodes(nodes, values)
+    }
+
+    private fun getOrCompile(template: String): List<TemplateNode> {
+        synchronized(compiledCache) {
+            compiledCache[template]?.let { return it }
+        }
+        val compiled = compile(template)
+        synchronized(compiledCache) {
+            compiledCache[template] = compiled
+        }
+        return compiled
+    }
+
+    private fun compile(template: String): List<TemplateNode> {
+        if (template.isEmpty()) return emptyList()
+        val nodes = mutableListOf<TemplateNode>()
         var index = 0
         while (index < template.length) {
             val start = template.indexOf('{', index)
             if (start < 0) {
-                out.append(template.substring(index))
+                if (index < template.length) {
+                    nodes += TemplateNode.Literal(template.substring(index))
+                }
                 break
             }
-            out.append(template.substring(index, start))
+            if (start > index) {
+                nodes += TemplateNode.Literal(template.substring(index, start))
+            }
             val end = findPlaceholderEnd(template, start + 1)
             if (end < 0) {
-                out.append(template.substring(start))
+                nodes += TemplateNode.Literal(template.substring(start))
                 break
             }
             val expression = template.substring(start + 1, end)
-            out.append(renderExpression(expression, values))
+            compileExpression(expression)?.let { nodes += it }
             index = end + 1
         }
-        return out.toString()
+        return nodes
     }
 
-    private fun renderExpression(expression: String, values: Map<String, Any?>): String {
+    private fun compileExpression(expression: String): TemplateNode? {
         val bracket = findTopLevelChar(expression, '[')
         if (bracket >= 0 && expression.endsWith("]")) {
             val condition = expression.substring(0, bracket)
             val branches = parseBranches(expression.substring(bracket + 1, expression.length - 1))
-            val selected = if (evaluateCondition(condition, values)) branches.first else branches.second
-            return render(selected, values)
+            return TemplateNode.ConditionalExpr(
+                orGroups = compileCondition(condition),
+                trueBranch = compile(branches.first),
+                falseBranch = compile(branches.second)
+            )
         }
 
         val tokens = splitOps(expression)
-        if (tokens.isEmpty()) return ""
-        var value: Any? = values[tokens.first()]
-        tokens.drop(1).forEach { op ->
-            value = applyTransform(value, op)
-        }
-        return valueToText(value)
+        if (tokens.isEmpty()) return null
+        val transforms = tokens.drop(1).map(::compileTransform)
+        return TemplateNode.FieldExpr(fieldName = tokens.first(), transforms = transforms)
     }
 
-    private fun evaluateCondition(expression: String, values: Map<String, Any?>): Boolean {
+    private fun compileCondition(expression: String): List<List<ParsedCondition>> {
         val tokens = splitOps(expression).filter { it.isNotBlank() }
-        if (tokens.isEmpty()) return false
-        val groups = mutableListOf<MutableList<Boolean>>()
-        var currentGroup = mutableListOf<Boolean>()
+        if (tokens.isEmpty()) return emptyList()
+        val groups = mutableListOf<MutableList<ParsedCondition>>()
+        var currentGroup = mutableListOf<ParsedCondition>()
         var index = 0
         while (index < tokens.size) {
             when (tokens[index]) {
@@ -67,70 +135,140 @@ class DebridStreamTemplateEngine @Inject constructor() {
                 else -> {
                     val field = tokens[index]
                     index++
-                    val ops = mutableListOf<String>()
+                    val ops = mutableListOf<ParsedConditionOp>()
                     while (index < tokens.size &&
                         tokens[index] != "and" &&
                         tokens[index] != "or" &&
                         !tokens[index].isFieldPath()
                     ) {
-                        ops += tokens[index]
+                        compileConditionOp(tokens[index])?.let { ops += it }
                         index++
                     }
-                    currentGroup += evaluateSingleCondition(values[field], ops)
+                    currentGroup += ParsedCondition(fieldName = field, ops = ops)
                 }
             }
         }
         groups += currentGroup
-        return groups.any { group -> group.isNotEmpty() && group.all { it } }
+        return groups
     }
 
-    private fun evaluateSingleCondition(value: Any?, ops: List<String>): Boolean {
+    private fun compileConditionOp(op: String): ParsedConditionOp? {
+        return when {
+            op == "exists" -> ParsedConditionOp.Exists
+            op == "istrue" -> ParsedConditionOp.IsTrue
+            op == "isfalse" -> ParsedConditionOp.IsFalse
+            op.startsWith("~=") -> ParsedConditionOp.Contains(op.drop(2).trim())
+            op.startsWith("~") -> ParsedConditionOp.Contains(op.drop(1).trim())
+            op.startsWith("=") -> ParsedConditionOp.Equals(op.drop(1).trim())
+            op.startsWith(">=") -> ParsedConditionOp.Gte(op.drop(2).trim().toDoubleOrNull())
+            op.startsWith("<=") -> ParsedConditionOp.Lte(op.drop(2).trim().toDoubleOrNull())
+            op.startsWith(">") -> ParsedConditionOp.Gt(op.drop(1).trim().toDoubleOrNull())
+            op.startsWith("<") -> ParsedConditionOp.Lt(op.drop(1).trim().toDoubleOrNull())
+            else -> null
+        }
+    }
+
+    private fun compileTransform(op: String): ParsedTransform {
+        return when {
+            op == "title" -> ParsedTransform.Title
+            op == "lower" -> ParsedTransform.Lower
+            op == "upper" -> ParsedTransform.Upper
+            op == "bytes" -> ParsedTransform.Bytes
+            op == "time" -> ParsedTransform.Time
+            op.startsWith("join(") -> {
+                val separator = parseArgs(op).firstOrNull() ?: ", "
+                ParsedTransform.Join(separator)
+            }
+            op.startsWith("replace(") -> {
+                val args = parseArgs(op)
+                if (args.size < 2) ParsedTransform.NoOp else ParsedTransform.Replace(args[0], args[1])
+            }
+            else -> ParsedTransform.NoOp
+        }
+    }
+
+    private fun renderNodes(nodes: List<TemplateNode>, values: Map<String, Any?>): String {
+        if (nodes.isEmpty()) return ""
+        val out = StringBuilder()
+        renderNodesInto(nodes, values, out)
+        return out.toString()
+    }
+
+    private fun renderNodesInto(nodes: List<TemplateNode>, values: Map<String, Any?>, out: StringBuilder) {
+        for (node in nodes) {
+            when (node) {
+                is TemplateNode.Literal -> out.append(node.text)
+                is TemplateNode.FieldExpr -> {
+                    var value: Any? = values[node.fieldName]
+                    for (transform in node.transforms) {
+                        value = applyTransform(value, transform)
+                    }
+                    out.append(valueToText(value))
+                }
+                is TemplateNode.ConditionalExpr -> {
+                    val branch = if (evaluateCondition(node.orGroups, values)) node.trueBranch else node.falseBranch
+                    renderNodesInto(branch, values, out)
+                }
+            }
+        }
+    }
+
+    private fun evaluateCondition(orGroups: List<List<ParsedCondition>>, values: Map<String, Any?>): Boolean {
+        if (orGroups.isEmpty()) return false
+        for (group in orGroups) {
+            if (group.isEmpty()) continue
+            var allTrue = true
+            for (condition in group) {
+                if (!evaluateSingleCondition(values[condition.fieldName], condition.ops)) {
+                    allTrue = false
+                    break
+                }
+            }
+            if (allTrue) return true
+        }
+        return false
+    }
+
+    private fun evaluateSingleCondition(value: Any?, ops: List<ParsedConditionOp>): Boolean {
         if (ops.isEmpty()) return isTruthy(value)
         var result = false
         var hasResult = false
-        ops.forEach { op ->
-            when {
-                op == "exists" -> {
+        for (op in ops) {
+            when (op) {
+                ParsedConditionOp.Exists -> {
                     result = exists(value)
                     hasResult = true
                 }
-                op == "istrue" -> {
+                ParsedConditionOp.IsTrue -> {
                     result = if (hasResult) result else asBoolean(value) == true
                     hasResult = true
                 }
-                op == "isfalse" -> {
+                ParsedConditionOp.IsFalse -> {
                     result = if (hasResult) !result else asBoolean(value) == false
                     hasResult = true
                 }
-                op.startsWith("~=") -> {
-                    val target = op.drop(2).trim()
-                    result = containsText(value, target)
+                is ParsedConditionOp.Contains -> {
+                    result = containsText(value, op.target)
                     hasResult = true
                 }
-                op.startsWith("~") -> {
-                    val target = op.drop(1).trim()
-                    result = containsText(value, target)
+                is ParsedConditionOp.Equals -> {
+                    result = equalsText(value, op.target)
                     hasResult = true
                 }
-                op.startsWith("=") -> {
-                    val target = op.drop(1).trim()
-                    result = equalsText(value, target)
+                is ParsedConditionOp.Gte -> {
+                    result = compareNumber(value, op.target) { left, right -> left >= right }
                     hasResult = true
                 }
-                op.startsWith(">=") -> {
-                    result = compareNumber(value, op.drop(2)) { left, right -> left >= right }
+                is ParsedConditionOp.Lte -> {
+                    result = compareNumber(value, op.target) { left, right -> left <= right }
                     hasResult = true
                 }
-                op.startsWith("<=") -> {
-                    result = compareNumber(value, op.drop(2)) { left, right -> left <= right }
+                is ParsedConditionOp.Gt -> {
+                    result = compareNumber(value, op.target) { left, right -> left > right }
                     hasResult = true
                 }
-                op.startsWith(">") -> {
-                    result = compareNumber(value, op.drop(1)) { left, right -> left > right }
-                    hasResult = true
-                }
-                op.startsWith("<") -> {
-                    result = compareNumber(value, op.drop(1)) { left, right -> left < right }
+                is ParsedConditionOp.Lt -> {
+                    result = compareNumber(value, op.target) { left, right -> left < right }
                     hasResult = true
                 }
             }
@@ -138,25 +276,21 @@ class DebridStreamTemplateEngine @Inject constructor() {
         return result
     }
 
-    private fun applyTransform(value: Any?, op: String): Any? {
-        return when {
-            op == "title" -> valueToText(value).titleCased()
-            op == "lower" -> valueToText(value).lowercase()
-            op == "upper" -> valueToText(value).uppercase()
-            op == "bytes" -> asNumber(value)?.let { formatBytes(it) }.orEmpty()
-            op == "time" -> asNumber(value)?.let { formatTime(it) }.orEmpty()
-            op.startsWith("join(") -> {
-                val separator = parseArgs(op).firstOrNull() ?: ", "
+    private fun applyTransform(value: Any?, op: ParsedTransform): Any? {
+        return when (op) {
+            ParsedTransform.Title -> valueToText(value).titleCased()
+            ParsedTransform.Lower -> valueToText(value).lowercase()
+            ParsedTransform.Upper -> valueToText(value).uppercase()
+            ParsedTransform.Bytes -> asNumber(value)?.let { formatBytes(it) }.orEmpty()
+            ParsedTransform.Time -> asNumber(value)?.let { formatTime(it) }.orEmpty()
+            is ParsedTransform.Join -> {
                 when (value) {
-                    is Iterable<*> -> value.mapNotNull { valueToText(it).takeIf { text -> text.isNotBlank() } }.joinToString(separator)
+                    is Iterable<*> -> value.mapNotNull { valueToText(it).takeIf { text -> text.isNotBlank() } }.joinToString(op.separator)
                     else -> valueToText(value)
                 }
             }
-            op.startsWith("replace(") -> {
-                val args = parseArgs(op)
-                if (args.size < 2) valueToText(value) else valueToText(value).replace(args[0], args[1])
-            }
-            else -> value
+            is ParsedTransform.Replace -> valueToText(value).replace(op.from, op.to)
+            ParsedTransform.NoOp -> value
         }
     }
 
@@ -334,9 +468,9 @@ class DebridStreamTemplateEngine @Inject constructor() {
         }
     }
 
-    private fun compareNumber(value: Any?, rawTarget: String, compare: (Double, Double) -> Boolean): Boolean {
+    private fun compareNumber(value: Any?, target: Double?, compare: (Double, Double) -> Boolean): Boolean {
         val left = asNumber(value) ?: return false
-        val right = rawTarget.trim().toDoubleOrNull() ?: return false
+        val right = target ?: return false
         return compare(left, right)
     }
 
@@ -368,7 +502,7 @@ class DebridStreamTemplateEngine @Inject constructor() {
     }
 
     private fun String.titleCased(): String {
-        return split(Regex("\\s+"))
+        return split(WHITESPACE_REGEX)
             .joinToString(" ") { word ->
                 if (word.isBlank()) {
                     word

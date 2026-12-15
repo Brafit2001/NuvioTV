@@ -12,6 +12,7 @@ import com.nuvio.tv.domain.model.ScraperInfo
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -92,6 +93,9 @@ class PluginDataStore @Inject constructor(
         String::class.java,
         Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
     )
+    private val repoListAdapter = moshi.adapter<List<PluginRepository>>(repoListType)
+    private val scraperListAdapter = moshi.adapter<List<ScraperInfo>>(scraperListType)
+    private val settingsMapAdapter = moshi.adapter<Map<String, Map<String, Any>>>(settingsMapType)
 
     // Plugin code directory - per-profile
     val codeDir: File
@@ -107,20 +111,23 @@ class PluginDataStore @Inject constructor(
 
     // Repositories
     val repositories: Flow<List<PluginRepository>> = profileState { pid ->
-        factory.get(pid, FEATURE).data.map { prefs ->
-            prefs[repositoriesKey]?.let { json ->
-                try {
-                    moshi.adapter<List<PluginRepository>>(repoListType).fromJson(json) ?: emptyList()
-                } catch (e: Exception) {
-                    emptyList()
-                }
-            } ?: emptyList()
-        }
-    }
+        factory.get(pid, FEATURE).data
+            .map { prefs -> prefs[repositoriesKey] }
+            .distinctUntilChanged()
+            .map { json ->
+                json?.let {
+                    try {
+                        repoListAdapter.fromJson(it) ?: emptyList()
+                    } catch (e: Exception) {
+                        emptyList()
+                    }
+                } ?: emptyList()
+            }
+    }.distinctUntilChanged()
 
     suspend fun saveRepositories(repos: List<PluginRepository>) {
             if (sharedPluginWriteBlocked()) return
-        val json = moshi.adapter<List<PluginRepository>>(repoListType).toJson(repos)
+        val json = repoListAdapter.toJson(repos)
         store().edit { prefs ->
             prefs[repositoriesKey] = json
         }
@@ -146,7 +153,7 @@ class PluginDataStore @Inject constructor(
         val index = current.indexOfFirst { it.id == repo.id }
         if (index >= 0) {
             current[index] = repo
-            val json = moshi.adapter<List<PluginRepository>>(repoListType).toJson(current)
+            val json = repoListAdapter.toJson(current)
             store().edit { prefs ->
                 prefs[repositoriesKey] = json
             }
@@ -155,20 +162,23 @@ class PluginDataStore @Inject constructor(
 
     // Scrapers
     val scrapers: Flow<List<ScraperInfo>> = profileState { pid ->
-        factory.get(pid, FEATURE).data.map { prefs ->
-            prefs[scrapersKey]?.let { json ->
-                try {
-                    moshi.adapter<List<ScraperInfo>>(scraperListType).fromJson(json) ?: emptyList()
-                } catch (e: Exception) {
-                    emptyList()
-                }
-            } ?: emptyList()
-        }
-    }
+        factory.get(pid, FEATURE).data
+            .map { prefs -> prefs[scrapersKey] }
+            .distinctUntilChanged()
+            .map { json ->
+                json?.let {
+                    try {
+                        scraperListAdapter.fromJson(it) ?: emptyList()
+                    } catch (e: Exception) {
+                        emptyList()
+                    }
+                } ?: emptyList()
+            }
+    }.distinctUntilChanged()
 
     suspend fun saveScrapers(scrapers: List<ScraperInfo>) {
             if (sharedPluginWriteBlocked()) return
-        val json = moshi.adapter<List<ScraperInfo>>(scraperListType).toJson(scrapers)
+        val json = scraperListAdapter.toJson(scrapers)
         store().edit { prefs ->
             prefs[scrapersKey] = json
         }
@@ -191,7 +201,7 @@ class PluginDataStore @Inject constructor(
         factory.get(pid, FEATURE).data.map { prefs ->
             prefs[pluginsEnabledKey] ?: true
         }
-    }
+    }.distinctUntilChanged()
 
     suspend fun setPluginsEnabled(enabled: Boolean) {
             if (sharedPluginWriteBlocked()) return
@@ -204,7 +214,7 @@ class PluginDataStore @Inject constructor(
         factory.get(pid, FEATURE).data.map { prefs ->
             prefs[groupStreamsByRepositoryKey] ?: false
         }
-    }
+    }.distinctUntilChanged()
 
     suspend fun setGroupStreamsByRepository(enabled: Boolean) {
             if (sharedPluginWriteBlocked()) return
@@ -250,7 +260,7 @@ class PluginDataStore @Inject constructor(
         val allSettings = prefs[scraperSettingsKey]?.let { json ->
             try {
                 @Suppress("UNCHECKED_CAST")
-                moshi.adapter<Map<String, Map<String, Any>>>(settingsMapType).fromJson(json) ?: emptyMap()
+                settingsMapAdapter.fromJson(json) ?: emptyMap()
             } catch (e: Exception) {
                 emptyMap()
             }
@@ -265,7 +275,7 @@ class PluginDataStore @Inject constructor(
         val allSettings = prefs[scraperSettingsKey]?.let { json ->
             try {
                 @Suppress("UNCHECKED_CAST")
-                moshi.adapter<Map<String, Map<String, Any>>>(settingsMapType).fromJson(json)?.toMutableMap()
+                settingsMapAdapter.fromJson(json)?.toMutableMap()
                     ?: mutableMapOf()
             } catch (e: Exception) {
                 mutableMapOf()
@@ -274,7 +284,7 @@ class PluginDataStore @Inject constructor(
 
         allSettings[scraperId] = settings
 
-        val json = moshi.adapter<Map<String, Map<String, Any>>>(settingsMapType).toJson(allSettings)
+        val json = settingsMapAdapter.toJson(allSettings)
         store().edit { p ->
             p[scraperSettingsKey] = json
         }

@@ -1,6 +1,8 @@
 package com.nuvio.tv.data.local
 
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.nuvio.tv.core.profile.ProfileManager
 import kotlinx.coroutines.flow.first
@@ -22,22 +24,33 @@ class BingeGroupCacheDataStore @Inject constructor(
 ) {
     companion object {
         private const val FEATURE = "binge_group_cache"
+        private const val PREFIX_BG = "bg_"
+        private const val PREFIX_FN = "bg_fn_"
+        private const val PREFIX_IH = "bg_ih_"
+        private const val PREFIX_TS = "bg_ts_"
+        private const val MAX_CACHED_ENTRIES = 100
+        private const val MAX_ENTRY_AGE_MS = 90L * 24L * 60L * 60L * 1000L // 90 days
     }
 
     private fun store(profileId: Int = profileManager.activeProfileId.value) =
         factory.get(profileId, FEATURE)
 
-    private fun prefKey(contentId: String) = stringPreferencesKey("bg_$contentId")
-    private fun filenamePrefKey(contentId: String) = stringPreferencesKey("bg_fn_$contentId")
-    private fun infoHashPrefKey(contentId: String) = stringPreferencesKey("bg_ih_$contentId")
+    private fun prefKey(contentId: String) = stringPreferencesKey("$PREFIX_BG$contentId")
+    private fun filenamePrefKey(contentId: String) = stringPreferencesKey("$PREFIX_FN$contentId")
+    private fun infoHashPrefKey(contentId: String) = stringPreferencesKey("$PREFIX_IH$contentId")
+    private fun updatedAtPrefKey(contentId: String) = longPreferencesKey("$PREFIX_TS$contentId")
 
     suspend fun save(contentId: String, bingeGroup: String) {
+        val nowMs = System.currentTimeMillis()
         store().edit { prefs ->
             prefs[prefKey(contentId)] = bingeGroup
+            prefs[updatedAtPrefKey(contentId)] = nowMs
+            pruneEntries(prefs, nowMs)
         }
     }
 
     suspend fun replace(contentId: String, bingeGroup: String?, filename: String? = null, infoHash: String? = null) {
+        val nowMs = System.currentTimeMillis()
         store().edit { prefs ->
             val value = bingeGroup?.takeIf { it.isNotBlank() }
             if (value == null) {
@@ -57,6 +70,12 @@ class BingeGroupCacheDataStore @Inject constructor(
             } else {
                 prefs[infoHashPrefKey(contentId)] = ih
             }
+            if (value == null && fn == null && ih == null) {
+                prefs.remove(updatedAtPrefKey(contentId))
+            } else {
+                prefs[updatedAtPrefKey(contentId)] = nowMs
+            }
+            pruneEntries(prefs, nowMs)
         }
     }
 
@@ -75,6 +94,50 @@ class BingeGroupCacheDataStore @Inject constructor(
     suspend fun remove(contentId: String) {
         store().edit { prefs ->
             prefs.remove(prefKey(contentId))
+            if (prefs[filenamePrefKey(contentId)] == null && prefs[infoHashPrefKey(contentId)] == null) {
+                prefs.remove(updatedAtPrefKey(contentId))
+            }
         }
+    }
+
+    private fun pruneEntries(prefs: MutablePreferences, nowMs: Long) {
+        val contentIds = mutableSetOf<String>()
+        val timestamps = mutableMapOf<String, Long>()
+        prefs.asMap().forEach { (key, value) ->
+            val name = key.name
+            when {
+                name.startsWith(PREFIX_TS) -> {
+                    val id = name.removePrefix(PREFIX_TS)
+                    contentIds += id
+                    if (value is Long) timestamps[id] = value
+                }
+                name.startsWith(PREFIX_FN) -> contentIds += name.removePrefix(PREFIX_FN)
+                name.startsWith(PREFIX_IH) -> contentIds += name.removePrefix(PREFIX_IH)
+                name.startsWith(PREFIX_BG) -> contentIds += name.removePrefix(PREFIX_BG)
+            }
+        }
+        val surviving = mutableListOf<Pair<String, Long>>()
+        contentIds.forEach { id ->
+            val ts = timestamps[id] ?: 0L
+            if (ts > 0L && nowMs - ts > MAX_ENTRY_AGE_MS) {
+                removeAllKeysFor(prefs, id)
+            } else {
+                surviving += id to ts
+            }
+        }
+        if (surviving.size > MAX_CACHED_ENTRIES) {
+            surviving.sortBy { it.second }
+            val excess = surviving.size - MAX_CACHED_ENTRIES
+            for (i in 0 until excess) {
+                removeAllKeysFor(prefs, surviving[i].first)
+            }
+        }
+    }
+
+    private fun removeAllKeysFor(prefs: MutablePreferences, contentId: String) {
+        prefs.remove(prefKey(contentId))
+        prefs.remove(filenamePrefKey(contentId))
+        prefs.remove(infoHashPrefKey(contentId))
+        prefs.remove(updatedAtPrefKey(contentId))
     }
 }

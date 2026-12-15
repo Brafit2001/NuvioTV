@@ -61,10 +61,13 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -191,6 +194,7 @@ class WatchProgressRepositoryImpl @Inject constructor(
     private val optimisticWatchedMovieAdditions = MutableStateFlow<Map<Int, Set<String>>>(emptyMap())
     private val optimisticWatchedMovieRemovals = MutableStateFlow<Map<Int, Set<String>>>(emptyMap())
     private val metadataMutex = Mutex()
+    private val metadataHydrationSemaphore = Semaphore(4)
     private val inFlightMetadataKeys = mutableSetOf<ProfileContentKey>()
     private val metadataHydrationLimit = 30
 
@@ -252,45 +256,60 @@ class WatchProgressRepositoryImpl @Inject constructor(
             }
         }
 
-        uniqueByContent.values.forEach { progress ->
+        val candidates = uniqueByContent.values.filter { progress ->
             val contentId = progress.contentId
-            if (contentId.isBlank()) return@forEach
+            if (contentId.isBlank()) return@filter false
             val key = ProfileContentKey(profileId, contentId)
-            if (metadataState.value.containsKey(contentId)) return@forEach
-            if (!canAttemptMetadata(key)) return@forEach
+            !metadataState.value.containsKey(contentId) && canAttemptMetadata(key)
+        }
+        if (candidates.isEmpty()) return
 
-            syncScope.launch {
-                val shouldFetch = metadataMutex.withLock {
-                    if (profileManager.activeProfileId.value != profileId) return@withLock false
-                    if (metadataState.value.containsKey(contentId)) return@withLock false
-                    if (inFlightMetadataKeys.contains(key)) return@withLock false
-                    if (synchronized(hydratedProgressKeys) { key in hydratedProgressKeys }) return@withLock false
-                    if (!canAttemptMetadata(key)) return@withLock false
-                    inFlightMetadataKeys.add(key)
-                    recordMetadataAttempt(key)
-                    true
-                }
-                if (!shouldFetch) return@launch
+        syncScope.launch {
+            val fetchedBatch = supervisorScope {
+                candidates.map { progress ->
+                    async {
+                        val contentId = progress.contentId
+                        val key = ProfileContentKey(profileId, contentId)
+                        val shouldFetch = metadataMutex.withLock {
+                            if (profileManager.activeProfileId.value != profileId) return@withLock false
+                            if (metadataState.value.containsKey(contentId)) return@withLock false
+                            if (inFlightMetadataKeys.contains(key)) return@withLock false
+                            if (synchronized(hydratedProgressKeys) { key in hydratedProgressKeys }) return@withLock false
+                            if (!canAttemptMetadata(key)) return@withLock false
+                            inFlightMetadataKeys.add(key)
+                            recordMetadataAttempt(key)
+                            true
+                        }
+                        if (!shouldFetch) return@async null
 
-                try {
-                    val metadata = fetchContentMetadata(
-                        contentId = contentId,
-                        contentType = progress.contentType
-                    ) ?: return@launch
-                    if (profileManager.activeProfileId.value != profileId) return@launch
-                    synchronized(hydratedProgressKeys) {
-                        hydratedProgressKeys.add(key)
+                        try {
+                            val metadata = metadataHydrationSemaphore.withPermit {
+                                if (profileManager.activeProfileId.value != profileId) return@withPermit null
+                                fetchContentMetadata(
+                                    contentId = contentId,
+                                    contentType = progress.contentType
+                                )
+                            } ?: return@async null
+                            if (profileManager.activeProfileId.value != profileId) return@async null
+                            synchronized(hydratedProgressKeys) {
+                                hydratedProgressKeys.add(key)
+                            }
+                            synchronized(metadataAttempts) {
+                                metadataAttempts.remove(key)
+                            }
+                            contentId to metadata
+                        } finally {
+                            metadataMutex.withLock {
+                                inFlightMetadataKeys.remove(key)
+                            }
+                        }
                     }
-                    synchronized(metadataAttempts) {
-                        metadataAttempts.remove(key)
-                    }
-                    metadataState.update { current ->
-                        current + (contentId to metadata)
-                    }
-                } finally {
-                    metadataMutex.withLock {
-                        inFlightMetadataKeys.remove(key)
-                    }
+                }.awaitAll().filterNotNull()
+            }
+
+            if (fetchedBatch.isNotEmpty() && profileManager.activeProfileId.value == profileId) {
+                metadataState.update { current ->
+                    current + fetchedBatch
                 }
             }
         }

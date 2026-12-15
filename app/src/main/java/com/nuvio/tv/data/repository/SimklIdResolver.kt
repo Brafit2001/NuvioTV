@@ -2,6 +2,12 @@ package com.nuvio.tv.data.repository
 
 import android.util.Log
 import com.nuvio.tv.data.simkl.SimklApiConfiguration
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -29,6 +35,14 @@ class SimklIdResolver @Inject constructor(
     private val clientId = simklConfig.clientId
     private val appName = simklConfig.appName
     private val appVersion = simklConfig.appVersion
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val noRedirectClient: OkHttpClient by lazy {
+        okHttpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
 
     data class ResolvedIds(
         val simklId: Long,
@@ -46,60 +60,97 @@ class SimklIdResolver @Inject constructor(
         val tvdbEpisode: Int
     )
 
-    private val idsCache = ConcurrentHashMap<String, ResolvedIds?>()
-    private val episodeCache = ConcurrentHashMap<Long, List<EpisodeMapping>>()
-    private val animeSeasonCache = ConcurrentHashMap<String, List<AnimeSeasonEntry>>()
+    private val idsCacheLock = Any()
+    private val idsCache = object : LinkedHashMap<String, ResolvedIds>(MAX_CACHE_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ResolvedIds>?): Boolean =
+            size > MAX_CACHE_ENTRIES
+    }
+
+    private val episodeCacheLock = Any()
+    private val episodeCache = object : LinkedHashMap<Long, List<EpisodeMapping>>(MAX_CACHE_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, List<EpisodeMapping>>?): Boolean =
+            size > MAX_CACHE_ENTRIES
+    }
+
+    private val animeSeasonCacheLock = Any()
+    private val animeSeasonCache = object : LinkedHashMap<String, List<AnimeSeasonEntry>>(MAX_CACHE_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<AnimeSeasonEntry>>?): Boolean =
+            size > MAX_CACHE_ENTRIES
+    }
+
+    private val inFlightIds = ConcurrentHashMap<String, Deferred<ResolvedIds?>>()
+    private val inFlightEpisodes = ConcurrentHashMap<Long, Deferred<List<EpisodeMapping>>>()
+    private val inFlightAnimeSeasons = ConcurrentHashMap<String, Deferred<List<AnimeSeasonEntry>?>>()
 
     suspend fun resolveIds(source: String, id: String, contentTypeHint: String? = null): ResolvedIds? {
         val cacheKey = if (contentTypeHint != null) "$source:$id:$contentTypeHint" else "$source:$id"
-        idsCache[cacheKey]?.let { return it }
+        synchronized(idsCacheLock) { idsCache[cacheKey] }?.let { return it }
         if (clientId.isBlank()) return null
 
-        return try {
-            val redirect = resolveViaRedirect(source, id, contentTypeHint) ?: return null
+        val deferred = inFlightIds.computeIfAbsent(cacheKey) {
+            scope.async {
+                try {
+                    val redirect = resolveViaRedirect(source, id, contentTypeHint) ?: return@async null
 
-            val detailsBody = httpGet("$baseUrl/${redirect.type}/${redirect.simklId}?extended=full&${commonParams()}") ?: return null
-            val details = JSONObject(detailsBody)
-            val ids = details.optJSONObject("ids")
+                    val detailsBody = httpGet("$baseUrl/${redirect.type}/${redirect.simklId}?extended=full&${commonParams()}")
+                        ?: return@async null
+                    val details = JSONObject(detailsBody)
+                    val ids = details.optJSONObject("ids")
 
-            ResolvedIds(
-                simklId = redirect.simklId,
-                type = redirect.type,
-                mal = ids?.optString("mal")?.takeIf { it.isNotBlank() },
-                anilist = ids?.optString("anilist")?.takeIf { it.isNotBlank() },
-                kitsu = ids?.optString("kitsu")?.takeIf { it.isNotBlank() },
-                imdb = ids?.optString("imdb")?.takeIf { it.isNotBlank() },
-                tvdbSeason = details.optInt("season", -1).takeIf { it > 0 }
-            ).also { idsCache[cacheKey] = it }
-        } catch (e: Exception) {
-            Log.d(TAG, "resolveIds $source:$id failed: ${e.message}")
-            null
+                    ResolvedIds(
+                        simklId = redirect.simklId,
+                        type = redirect.type,
+                        mal = ids?.optString("mal")?.takeIf { it.isNotBlank() },
+                        anilist = ids?.optString("anilist")?.takeIf { it.isNotBlank() },
+                        kitsu = ids?.optString("kitsu")?.takeIf { it.isNotBlank() },
+                        imdb = ids?.optString("imdb")?.takeIf { it.isNotBlank() },
+                        tvdbSeason = details.optInt("season", -1).takeIf { it > 0 }
+                    ).also { resolved ->
+                        synchronized(idsCacheLock) { idsCache[cacheKey] = resolved }
+                    }
+                } catch (e: Exception) {
+                    Log.d(TAG, "resolveIds $source:$id failed: ${e.message}")
+                    null
+                } finally {
+                    inFlightIds.remove(cacheKey)
+                }
+            }
         }
+        return deferred.await()
     }
 
     suspend fun getEpisodeMapping(simklId: Long, type: String = "anime"): List<EpisodeMapping> {
-        episodeCache[simklId]?.let { return it }
+        synchronized(episodeCacheLock) { episodeCache[simklId] }?.let { return it }
         if (clientId.isBlank()) return emptyList()
 
-        return try {
-            val body = httpGet("$baseUrl/$type/episodes/$simklId?${commonParams()}") ?: return emptyList()
-            val episodes = JSONArray(body)
-            val mapping = mutableListOf<EpisodeMapping>()
-            for (i in 0 until episodes.length()) {
-                val ep = episodes.getJSONObject(i)
-                val epNum = ep.optInt("episode", -1)
-                val tvdb = ep.optJSONObject("tvdb") ?: continue
-                val tvdbSeason = tvdb.optInt("season", -1)
-                val tvdbEpisode = tvdb.optInt("episode", -1)
-                if (epNum > 0 && tvdbSeason > 0 && tvdbEpisode > 0) {
-                    mapping.add(EpisodeMapping(epNum, tvdbSeason, tvdbEpisode))
+        val deferred = inFlightEpisodes.computeIfAbsent(simklId) {
+            scope.async {
+                try {
+                    val body = httpGet("$baseUrl/$type/episodes/$simklId?${commonParams()}") ?: return@async emptyList()
+                    val episodes = JSONArray(body)
+                    val mapping = mutableListOf<EpisodeMapping>()
+                    for (i in 0 until episodes.length()) {
+                        val ep = episodes.getJSONObject(i)
+                        val epNum = ep.optInt("episode", -1)
+                        val tvdb = ep.optJSONObject("tvdb") ?: continue
+                        val tvdbSeason = tvdb.optInt("season", -1)
+                        val tvdbEpisode = tvdb.optInt("episode", -1)
+                        if (epNum > 0 && tvdbSeason > 0 && tvdbEpisode > 0) {
+                            mapping.add(EpisodeMapping(epNum, tvdbSeason, tvdbEpisode))
+                        }
+                    }
+                    mapping.also { resolved ->
+                        synchronized(episodeCacheLock) { episodeCache[simklId] = resolved }
+                    }
+                } catch (e: Exception) {
+                    Log.d(TAG, "getEpisodeMapping $type:$simklId failed: ${e.message}")
+                    emptyList()
+                } finally {
+                    inFlightEpisodes.remove(simklId)
                 }
             }
-            mapping.also { episodeCache[simklId] = it }
-        } catch (e: Exception) {
-            Log.d(TAG, "getEpisodeMapping $type:$simklId failed: ${e.message}")
-            emptyList()
         }
+        return deferred.await()
     }
 
     suspend fun resolveEpisodeTvdb(source: String, id: String, episode: Int): Pair<Int, Int>? {
@@ -136,58 +187,75 @@ class SimklIdResolver @Inject constructor(
 
     private suspend fun resolveSeasonSimklId(parentSimklId: Long, type: String, tvdbSeason: Int): Long? {
         val cacheKey = "anime_seasons:$parentSimklId"
-        animeSeasonCache[cacheKey]?.let { seasons ->
+        synchronized(animeSeasonCacheLock) { animeSeasonCache[cacheKey] }?.let { seasons ->
             return seasons.firstOrNull { it.tvdbSeason == tvdbSeason }?.simklId
         }
 
-        return try {
-            val body = httpGet(
-                "$baseUrl/$type/$parentSimklId?extended=full_anime_seasons&${commonParams()}"
-            ) ?: return null
-            val details = JSONObject(body)
-            val seasonsArray = details.optJSONArray("mapped_tvdb_seasons") ?: return null
+        val deferred = inFlightAnimeSeasons.computeIfAbsent(cacheKey) {
+            scope.async {
+                try {
+                    val body = httpGet(
+                        "$baseUrl/$type/$parentSimklId?extended=full_anime_seasons&${commonParams()}"
+                    ) ?: return@async null
+                    val details = JSONObject(body)
+                    val seasonsArray = details.optJSONArray("mapped_tvdb_seasons") ?: return@async null
 
-            val seasons = mutableListOf<AnimeSeasonEntry>()
-            for (i in 0 until seasonsArray.length()) {
-                val entry = seasonsArray.getJSONObject(i)
-                val simklId = entry.optLong("simkl_id", -1L).takeIf { it > 0 } ?: continue
-                val mappedTvdbSeason = entry.optInt("tvdb_season", -1).takeIf { it > 0 } ?: continue
-                seasons.add(AnimeSeasonEntry(simklId, mappedTvdbSeason))
+                    val seasons = mutableListOf<AnimeSeasonEntry>()
+                    for (i in 0 until seasonsArray.length()) {
+                        val entry = seasonsArray.getJSONObject(i)
+                        val simklId = entry.optLong("simkl_id", -1L).takeIf { it > 0 } ?: continue
+                        val mappedTvdbSeason = entry.optInt("tvdb_season", -1).takeIf { it > 0 } ?: continue
+                        seasons.add(AnimeSeasonEntry(simklId, mappedTvdbSeason))
+                    }
+                    synchronized(animeSeasonCacheLock) { animeSeasonCache[cacheKey] = seasons }
+                    seasons
+                } catch (e: Exception) {
+                    Log.d(TAG, "resolveSeasonSimklId anime:$parentSimklId failed: ${e.message}")
+                    null
+                } finally {
+                    inFlightAnimeSeasons.remove(cacheKey)
+                }
             }
-            animeSeasonCache[cacheKey] = seasons
-            seasons.firstOrNull { it.tvdbSeason == tvdbSeason }?.simklId
-        } catch (e: Exception) {
-            Log.d(TAG, "resolveSeasonSimklId anime:$parentSimklId season:$tvdbSeason failed: ${e.message}")
-            null
         }
+        return deferred.await()?.firstOrNull { it.tvdbSeason == tvdbSeason }?.simklId
     }
 
     private suspend fun resolveIdsBySimklId(simklId: Long, type: String): ResolvedIds? {
         val cacheKey = "simkl:$simklId"
-        idsCache[cacheKey]?.let { return it }
+        synchronized(idsCacheLock) { idsCache[cacheKey] }?.let { return it }
 
-        return try {
-            val detailsBody = httpGet("$baseUrl/$type/$simklId?extended=full&${commonParams()}") ?: return null
-            val details = JSONObject(detailsBody)
-            val ids = details.optJSONObject("ids")
+        val deferred = inFlightIds.computeIfAbsent(cacheKey) {
+            scope.async {
+                try {
+                    val detailsBody = httpGet("$baseUrl/$type/$simklId?extended=full&${commonParams()}")
+                        ?: return@async null
+                    val details = JSONObject(detailsBody)
+                    val ids = details.optJSONObject("ids")
 
-            ResolvedIds(
-                simklId = simklId,
-                type = type,
-                mal = ids?.optString("mal")?.takeIf { it.isNotBlank() },
-                anilist = ids?.optString("anilist")?.takeIf { it.isNotBlank() },
-                kitsu = ids?.optString("kitsu")?.takeIf { it.isNotBlank() },
-                imdb = ids?.optString("imdb")?.takeIf { it.isNotBlank() },
-                tvdbSeason = details.optInt("season", -1).takeIf { it > 0 }
-            ).also { idsCache[cacheKey] = it }
-        } catch (e: Exception) {
-            Log.d(TAG, "resolveIdsBySimklId $type:$simklId failed: ${e.message}")
-            null
+                    ResolvedIds(
+                        simklId = simklId,
+                        type = type,
+                        mal = ids?.optString("mal")?.takeIf { it.isNotBlank() },
+                        anilist = ids?.optString("anilist")?.takeIf { it.isNotBlank() },
+                        kitsu = ids?.optString("kitsu")?.takeIf { it.isNotBlank() },
+                        imdb = ids?.optString("imdb")?.takeIf { it.isNotBlank() },
+                        tvdbSeason = details.optInt("season", -1).takeIf { it > 0 }
+                    ).also { resolved ->
+                        synchronized(idsCacheLock) { idsCache[cacheKey] = resolved }
+                    }
+                } catch (e: Exception) {
+                    Log.d(TAG, "resolveIdsBySimklId $type:$simklId failed: ${e.message}")
+                    null
+                } finally {
+                    inFlightIds.remove(cacheKey)
+                }
+            }
         }
+        return deferred.await()
     }
 
     private suspend fun resolveViaRedirect(source: String, id: String, contentTypeHint: String? = null): RedirectResult? {
-        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        return withContext(Dispatchers.IO) {
             val typeParam = when (contentTypeHint?.trim()?.lowercase()) {
                 "movie", "film" -> "&type=movie"
                 "series", "tv", "show", "tvshow" -> "&type=tv"
@@ -195,21 +263,17 @@ class SimklIdResolver @Inject constructor(
                 else -> ""
             }
             val url = "$baseUrl/redirect?to=simkl&$source=$id$typeParam&${commonParams()}"
-            val noRedirectClient = okHttpClient.newBuilder()
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .build()
             val request = Request.Builder().url(url).get().build()
-            val response = noRedirectClient.newCall(request).execute()
-            val location = response.header("Location")
-            response.close()
-            location?.let { parseRedirectLocation(it) }
+            noRedirectClient.newCall(request).execute().use { response ->
+                val location = response.header("Location")
+                location?.let { parseRedirectLocation(it) }
+            }
         }
     }
 
     @Suppress("BlockingMethodInNonBlockingContext")
     private suspend fun httpGet(url: String): String? {
-        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        return withContext(Dispatchers.IO) {
             val request = Request.Builder().url(url).get().build()
             okHttpClient.newCall(request).execute().use { response ->
                 if (response.isSuccessful) response.body?.string() else null
@@ -222,6 +286,7 @@ class SimklIdResolver @Inject constructor(
 
     companion object {
         private const val TAG = "SimklIdResolver"
+        private const val MAX_CACHE_ENTRIES = 256
     }
 }
 

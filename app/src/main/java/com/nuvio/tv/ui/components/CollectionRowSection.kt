@@ -49,6 +49,7 @@ import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
@@ -68,6 +69,7 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
 import com.nuvio.tv.domain.model.Collection
 import com.nuvio.tv.domain.model.CardDepthSurface
 import com.nuvio.tv.domain.model.CollectionFolder
@@ -259,8 +261,12 @@ private fun FolderCard(
         PosterShape.SQUARE -> { tileWidth = posterCardStyle.width; tileHeight = posterCardStyle.width }
     }
 
-    val shape = RoundedCornerShape(posterCardStyle.cornerRadius)
+    val shape = remember(posterCardStyle.cornerRadius) { RoundedCornerShape(posterCardStyle.cornerRadius) }
     val cardDepthStyle = LocalCardDepthStyle.current
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val tileWidthPx = remember(density, tileWidth) { with(density) { tileWidth.roundToPx() }.coerceAtLeast(1) }
+    val tileHeightPx = remember(density, tileHeight) { with(density) { tileHeight.roundToPx() }.coerceAtLeast(1) }
     val cardGlow = rememberArtworkBackedCardGlow(
         imageUrl = folder.coverImageUrl,
         fallbackSeed = "${collection.title}:${folder.title}:${folder.coverEmoji.orEmpty()}",
@@ -303,8 +309,15 @@ private fun FolderCard(
         ) {
             val activeImageUrl = collectionFolderCardImageUrl(folder, isFocused)
             if (!activeImageUrl.isNullOrBlank()) {
+                val coverRequest = remember(context, activeImageUrl, tileWidthPx, tileHeightPx) {
+                    ImageRequest.Builder(context)
+                        .data(activeImageUrl)
+                        .memoryCacheKey("${activeImageUrl}_${tileWidthPx}x${tileHeightPx}")
+                        .size(width = tileWidthPx, height = tileHeightPx)
+                        .build()
+                }
                 AsyncImage(
-                    model = activeImageUrl,
+                    model = coverRequest,
                     contentDescription = if (folder.hideTitle) folder.title else null,
                     modifier = Modifier
                         .fillMaxSize()
@@ -337,19 +350,26 @@ private fun FolderCard(
             // GIF overlay: show on top of cover image or emoji, visible only once loaded
             val focusGifUrl = if (isFocused && folder.focusGifEnabled) folder.focusGifUrl else null
             if (!focusGifUrl.isNullOrBlank()) {
+                val gifRequest = remember(context, focusGifUrl, tileWidthPx, tileHeightPx) {
+                    ImageRequest.Builder(context)
+                        .data(focusGifUrl)
+                        .memoryCacheKey("${focusGifUrl}_${tileWidthPx}x${tileHeightPx}")
+                        .size(width = tileWidthPx, height = tileHeightPx)
+                        .build()
+                }
                 var gifLoaded by remember(focusGifUrl) { mutableStateOf(false) }
-                val gifAlpha by animateFloatAsState(
+                val gifAlphaState = animateFloatAsState(
                     targetValue = if (gifLoaded) 1f else 0f,
                     animationSpec = tween(durationMillis = 200),
                     label = "gifFadeIn"
                 )
                 AsyncImage(
-                    model = focusGifUrl,
+                    model = gifRequest,
                     contentDescription = null,
                     modifier = Modifier
                         .fillMaxSize()
                         .clip(shape)
-                        .graphicsLayer { alpha = gifAlpha },
+                        .graphicsLayer { alpha = gifAlphaState.value },
                     contentScale = ContentScale.FillBounds,
                     onSuccess = { gifLoaded = true }
                 )
