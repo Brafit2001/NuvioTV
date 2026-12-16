@@ -23,7 +23,8 @@ import javax.inject.Singleton
 class ProfileManager @Inject constructor(
     private val profileDataStore: ProfileDataStore,
     private val factory: ProfileDataStoreFactory,
-    private val credentialStores: Set<@JvmSuppressWildcards ProfileScopedCredentialStore>,
+    // Lazy: the stores pull in tracking/media-server graphs that only profile removal needs.
+    private val credentialStores: dagger.Lazy<Set<@JvmSuppressWildcards ProfileScopedCredentialStore>>,
     @ApplicationContext private val context: Context
 ) {
     companion object {
@@ -134,7 +135,7 @@ class ProfileManager @Inject constructor(
 
     private suspend fun removeLocalProfileData(id: Int) {
         if (id == 1) return
-        credentialStores.forEach { store -> store.removeProfile(id) }
+        credentialStores.get().forEach { store -> store.removeProfile(id) }
         deleteProfileDataAsync(id)
     }
 

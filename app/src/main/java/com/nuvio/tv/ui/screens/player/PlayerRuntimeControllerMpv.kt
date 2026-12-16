@@ -350,10 +350,14 @@ internal fun PlayerRuntimeController.updateMpvTracksOnTick() {
     tryAutoSelectPreferredSubtitleFromAvailableTracks()
 }
 
-/** mpv only reports the video transfer once it has decoded video params, so this is re-read each tick. */
+/**
+ * mpv only reports the video transfer once it has decoded video params, so this is re-read each
+ * tick until it does; it doesn't change afterwards, until the next load resets the flag.
+ */
 private fun PlayerRuntimeController.updateMpvHdrVideoState() {
-    if (!isUsingMpvEngine()) return
+    if (!isUsingMpvEngine() || mpvHdrVideoResolved) return
     val isHdrVideo = mpvView?.readVideoIsHdr() ?: return
+    mpvHdrVideoResolved = true
     if (_uiState.value.isHdrVideo != isHdrVideo) {
         _uiState.update { it.copy(isHdrVideo = isHdrVideo) }
     }

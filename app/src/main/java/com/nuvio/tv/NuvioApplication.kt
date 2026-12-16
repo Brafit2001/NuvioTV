@@ -24,8 +24,6 @@ import com.nuvio.tv.core.image.StaleWhileRevalidateCacheStrategy
 import com.nuvio.tv.core.runtime.PluginRuntimeHooks
 import com.nuvio.tv.core.sync.StartupSyncService
 import com.nuvio.tv.core.sync.androidtv.AndroidTvChannelSyncService
-import com.nuvio.tv.core.network.IPv4FirstDns
-import com.nuvio.tv.core.network.NoDelaySocketFactory
 import com.nuvio.tv.core.network.imageNetworkFetcherFactory
 import com.nuvio.tv.data.local.ImagePerformancePreferences
 import com.nuvio.tv.data.local.SentrySettingsDataStore
@@ -55,6 +53,7 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
     @Inject lateinit var imagePerformancePreferences: dagger.Lazy<ImagePerformancePreferences>
     @Inject lateinit var simklAnimeIdPreferenceHolder: dagger.Lazy<SimklAnimeIdPreferenceHolder>
     @Inject lateinit var serverUserStateProjection: dagger.Lazy<ServerUserStateProjection>
+    @Inject lateinit var baseOkHttpClient: dagger.Lazy<OkHttpClient>
 
     private val appStartupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -119,10 +118,15 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
                 maxRequests = 32
                 maxRequestsPerHost = 16
             }
-            OkHttpClient.Builder()
+            // Shares the app client's connection pool, DNS and socket factory (resolved on Coil's
+            // fetch thread, not at startup) but none of its interceptors or HTTP cache.
+            baseOkHttpClient.get().newBuilder()
+                .apply {
+                    interceptors().clear()
+                    networkInterceptors().clear()
+                }
+                .cache(null)
                 .dispatcher(imageDispatcher)
-                .dns(IPv4FirstDns())
-                .socketFactory(NoDelaySocketFactory)
                 .connectTimeout(4, TimeUnit.SECONDS)
                 .readTimeout(5, TimeUnit.SECONDS)
                 .callTimeout(12, TimeUnit.SECONDS)

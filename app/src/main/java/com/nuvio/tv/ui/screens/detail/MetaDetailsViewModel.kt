@@ -1034,6 +1034,9 @@ class MetaDetailsViewModel @Inject constructor(
         // then emit real data. Take the first non-empty emission, or fallback to empty after timeout.
         val progressDeferred = viewModelScope.async {
             val flow = watchProgressRepository.getAllEpisodeProgress(contentId)
+            // Only a tracking provider emits a placeholder empty map first; local progress is
+            // final at once, so a series without progress must not wait for the timeout.
+            if (!watchProgressRepository.hasActiveTrackingProgressProvider()) return@async flow.first()
             // Try to get a non-empty result within 150ms; fall back to whatever is available.
             withTimeoutOrNull(150L) {
                 flow.first { it.isNotEmpty() }
@@ -1454,10 +1457,13 @@ class MetaDetailsViewModel @Inject constructor(
             _uiState.update {
                 it.copy(
                     episodeImdbRatings = emptyMap(),
-                    isEpisodeRatingsLoading = true,
+                    isEpisodeRatingsLoading = false,
                     episodeRatingsError = null
                 )
             }
+            // Hidden ratings are never painted: fetch them only once the preference shows them.
+            layoutPreferenceDataStore.detailImdbRatingsVisibility.first { it.showEpisodeRatings }
+            _uiState.update { it.copy(isEpisodeRatingsLoading = true) }
 
             // Ratings the addon supplied on meta.videos[].rating. The repository below
             // still wins wherever it has an entry.
@@ -2952,7 +2958,9 @@ class MetaDetailsViewModel @Inject constructor(
                 } else {
                     trailerSettingsDataStore.settings.first().enabled
                 }
-                if (!autoplayEnabled && !buttonEnabled) {
+                if (!shouldLookupTrailerOnOpen(autoplayEnabled, buttonEnabled, meta.trailerYtIds)) {
+                    // Known IDs can wait for a press. Otherwise the service discovers availability.
+                    _uiState.update { it.copy(trailerOnDemand = buttonEnabled) }
                     return@launch
                 }
             }
@@ -3021,7 +3029,9 @@ class MetaDetailsViewModel @Inject constructor(
                     state.copy(
                         trailerUrl = url,
                         trailerAudioUrl = audioUrl,
-                        isTrailerLoading = false
+                        isTrailerLoading = false,
+                        // A failed press hides the button, as an eager miss always did.
+                        trailerOnDemand = state.trailerOnDemand && url != null
                     )
                 }
             }

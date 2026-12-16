@@ -61,6 +61,26 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+        <!-- Sentry is initialised manually (SentryInitializer, auto-init=false), which installs the
+             crash, ANR and NDK handlers itself. These providers would only run before
+             Application.onCreate: the init provider is a no-op without auto-init, the performance
+             one feeds app-start tracing/profiling (disabled), and NDK preload needs
+             io.sentry.ndk.preload (unset). -->
+        <provider
+            android:name="io.sentry.android.core.SentryInitProvider"
+            android:authorities="${applicationId}.SentryInitProvider"
+            tools:node="remove" />
+        <provider
+            android:name="io.sentry.android.core.SentryPerformanceProvider"
+            android:authorities="${applicationId}.SentryPerformanceProvider"
+            tools:node="remove" />
+        <provider
+            android:name="io.sentry.ndk.SentryNdkPreloadProvider"
+            tools:ignore="MissingClass"
+            android:authorities="${applicationId}.SentryNdkPreloadProvider"
+            tools:node="remove" />
+
+
         <receiver
             android:name=".core.sync.androidtv.TvChannelBootReceiver"
             android:exported="true">

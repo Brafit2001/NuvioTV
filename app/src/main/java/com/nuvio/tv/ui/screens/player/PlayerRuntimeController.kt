@@ -445,6 +445,7 @@ class PlayerRuntimeController(
     internal var hideSubtitleDelayOverlayJob: Job? = null
     internal var subtitleAutoSyncLoadJob: Job? = null
     internal var automaticSubtitleSyncJob: Job? = null // AutoSync hook
+    internal var autoSyncIndexPrefetchJob: Job? = null // AutoSync hook
     /** mpv: the add-on subtitle download and sub-add in flight, which AutoSync lets land first. */
     internal var mpvAddonSubtitleSelectionJob: Job? = null // AutoSync hook
     /** ExoPlayer sidecar path: external addon cues without setMediaSource (preserves buffer). */
@@ -497,7 +498,11 @@ class PlayerRuntimeController(
     internal var lastKnownDuration: Long = 0L
 
     internal var playbackStartedForParentalGuide = false
-    internal var hasRenderedFirstFrame = false
+    /** [hasRenderedFirstFrame] as a flow, so work deferred until the first frame can wait for it. */
+    internal val firstFrameRendered = MutableStateFlow(false)
+    internal var hasRenderedFirstFrame: Boolean
+        get() = firstFrameRendered.value
+        set(value) { firstFrameRendered.value = value }
     // Prevent the previous stream's end from completing the new stream.
     internal var endDetectionArmed = false
     // Ignore EOF until MPV has reported a non-EOF state for this stream.
@@ -645,6 +650,8 @@ class PlayerRuntimeController(
     internal var mpvLastDemuxerCacheSec: Double = 0.0
     internal var mpvActivePlaylistEntryId: Long? = null
     internal var mpvLastFileError: String? = null
+    /** mpv reported this load's HDR state; reset by [registerMpvEventRelay] on every media load. */
+    internal var mpvHdrVideoResolved = false
     internal var mpvErrorRecoveryArmed: Boolean = false
     internal var mpvStableProgressResetJob: Job? = null
     @Volatile internal var mpvLastErrorLogLine: String? = null
@@ -840,6 +847,8 @@ class PlayerRuntimeController(
     fun onCleared() {
         playerSession.close()
         stopServerPlayback()
+        // Before releasePlayer(): it drops _loadControl, which identifies this player's allocator.
+        releaseProcessWideReferences()
         releasePlayer()
         stopTorrentStream()
         torrentService.shutdown()

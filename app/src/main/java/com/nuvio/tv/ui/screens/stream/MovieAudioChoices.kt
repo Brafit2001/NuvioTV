@@ -60,13 +60,7 @@ internal fun movieAudioChoices(
     val ranked = ready.map { it to DirectDebridStreamFilter.facts(it, settings) }
         .sortedWith(compareBy({ it.second.quality in lowQuality }, { it.second.resolutionRank },
             { it.second.qualityRank }, { it.first.getStreamUrl() == null }))
-    val titlePattern = movieTitle.split(Regex("""[^\p{L}\d]+""")).filter(String::isNotEmpty)
-        .takeIf { it.isNotEmpty() }?.let { words ->
-            Regex(
-                words.joinToString("""[^\p{L}\d]+""", prefix = """(?<![\p{L}\d])""", postfix = """(?![\p{L}\d])"""),
-                RegexOption.IGNORE_CASE,
-            )
-        }
+    val titlePattern = titlePattern(movieTitle)
     val choices = linkedMapOf<String, MutableList<Stream>>()
     val resolutions = mutableMapOf<String, Int>()
     for ((stream, facts) in ranked) {
@@ -84,6 +78,25 @@ internal fun movieAudioChoices(
             "es-419" -> 2
             else -> 3
         } }
+}
+
+private val wordSeparator = Regex("""[^\p{L}\d]+""")
+
+// One screen asks for the same title on every stream update; keep its compiled pattern.
+@Volatile
+private var lastTitlePattern: Pair<String, Regex?>? = null
+
+private fun titlePattern(movieTitle: String): Regex? {
+    lastTitlePattern?.let { (title, pattern) -> if (title == movieTitle) return pattern }
+    val pattern = movieTitle.split(wordSeparator).filter(String::isNotEmpty)
+        .takeIf { it.isNotEmpty() }?.let { words ->
+            Regex(
+                words.joinToString(wordSeparator.pattern, prefix = """(?<![\p{L}\d])""", postfix = """(?![\p{L}\d])"""),
+                RegexOption.IGNORE_CASE,
+            )
+        }
+    lastTitlePattern = movieTitle to pattern
+    return pattern
 }
 
 private val flag = Regex("[\\x{1F1E6}-\\x{1F1FF}]{2}")

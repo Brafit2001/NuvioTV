@@ -84,7 +84,6 @@ import javax.inject.Inject
 
 private const val TAG = "StreamScreenViewModel"
 private const val DIRECT_AUTOPLAY_HARD_TIMEOUT_MS = 60_000L
-private const val STREAM_FILTER_PAGE_SIZE = 100
 private const val STREAM_BADGE_BATCH_SIZE = 50
 
 @HiltViewModel
@@ -129,12 +128,6 @@ class StreamScreenViewModel @Inject constructor(
     private var sourceChipErrorDismissJob: Job? = null
     private var pendingCacheSaveJob: Job? = null
     private var streamBadgePresentationJob: Job? = null
-    private var streamFilterExpandJob: Job? = null
-    @Volatile
-    private var streamFilterFullList: List<Stream> = emptyList()
-    private var streamBadgePresentationRequestId = 0L
-    @Volatile
-    private var badgedAddonNames: Set<String> = emptySet()
     private var playbackMetaVideos: List<Video>? = null
 
     private val embeddedStreamGroupName: String by lazy {
@@ -164,6 +157,10 @@ class StreamScreenViewModel @Inject constructor(
     internal val homePlayback = savedStateHandle.getOptionalString("homePlayback")
     private val manualSelection = homePlayback != null ||
         savedStateHandle.get<String>("manualSelection")?.toBooleanStrictOrNull() == true
+    // Badges are only painted by the manual stream list.
+    private val manualListOpened = MutableStateFlow(homePlayback == null)
+    @Volatile
+    private var streamListShown = false
     private val streamCacheKey: String = "${contentType.lowercase()}|$videoId"
     private val partyKey: String = com.nuvio.tv.core.party.partyMediaKey(
         metaType = contentType,
@@ -278,65 +275,39 @@ class StreamScreenViewModel @Inject constructor(
         }
     }
 
-    private fun scheduleStreamBadgePresentation(groups: List<AddonStreams>) {
-        // Only process addon groups that haven't been badged yet
-        val newGroups = groups.filter { it.addonName !in badgedAddonNames }
-        if (newGroups.isEmpty()) return
-
-        // Don't cancel a running job — let it finish its current addons.
-        // After it completes, it will check for any new addons that arrived.
+    private fun observeStreamBadges() {
         if (streamBadgePresentationJob?.isActive == true) return
-
         streamBadgePresentationJob = viewModelScope.launch(Dispatchers.Default) {
-            // Read badge rules once up front instead of hitting DataStore per batch.
             val badgeRules = streamBadgePresentation.readRules()
-            if (!streamBadgePresentation.hasActiveFilters(badgeRules)) {
-                badgedAddonNames = badgedAddonNames + newGroups.map { it.addonName }.toSet()
-                return@launch
-            }
-            var pending = newGroups
-            while (pending.isNotEmpty()) {
-                val allNewStreams = pending.flatMap { it.streams }
-                val batches = allNewStreams.chunked(STREAM_BADGE_BATCH_SIZE)
-                for (batch in batches) {
+            if (!streamBadgePresentation.hasActiveFilters(badgeRules)) return@launch
+
+            // A repository can emit more links for the same addon in later batches.
+            val processed = mutableSetOf<Stream>()
+            _uiState.map { it.allStreams }.distinctUntilChanged().collect { streams ->
+                val pending = streams.filterNot(processed::contains)
+                for (batch in pending.chunked(STREAM_BADGE_BATCH_SIZE)) {
                     ensureActive()
                     val batchGroup = AddonStreams(addonName = "", addonLogo = null, streams = batch)
                     val badgedBatch = streamBadgePresentation.apply(listOf(batchGroup), badgeRules)
                         .firstOrNull()?.streams ?: batch
                     ensureActive()
-                    val badgedByKey = badgedBatch.associateBy { it.badgeMergeKey() }
+                    processed.addAll(badgedBatch)
+                    if (badgedBatch == batch) continue
+                    val replacements = batch.zip(badgedBatch).toMap()
                     updateUiStateIfChanged { state ->
                         val updatedAddonStreams = state.addonStreams.map { group ->
                             group.copy(
-                                streams = group.streams.map { stream ->
-                                    badgedByKey[stream.badgeMergeKey()] ?: stream
-                                }
+                                streams = group.streams.map { replacements[it] ?: it }
                             )
                         }
                         val updatedAllStreams = updatedAddonStreams.flatMap { it.streams }
-                        val currentFilter = state.selectedAddonFilter
-                        val fullFiltered = groupStreamsByProvider(if (currentFilter == null) {
-                            updatedAllStreams
-                        } else {
-                            updatedAllStreams.filter { it.addonName == currentFilter }
-                        })
-                        streamFilterFullList = fullFiltered
-                        val pageEnd = state.filteredStreams.size
-                            .coerceAtLeast(STREAM_FILTER_PAGE_SIZE.coerceAtMost(fullFiltered.size))
-                            .coerceAtMost(fullFiltered.size)
                         state.copy(
                             addonStreams = updatedAddonStreams,
                             allStreams = updatedAllStreams,
-                            filteredStreams = if (pageEnd >= fullFiltered.size) fullFiltered
-                                else fullFiltered.subList(0, pageEnd)
+                            streamsByFilter = streamsByFilter(updatedAllStreams)
                         )
                     }
                 }
-                // Mark processed addons as done
-                badgedAddonNames = badgedAddonNames + pending.map { it.addonName }.toSet()
-                // Check if new addons arrived while we were processing
-                val currentAddons = _uiState.value.addonStreams
-                pending = currentAddons.filter { it.addonName !in badgedAddonNames }
             }
         }
     }
@@ -366,8 +337,25 @@ class StreamScreenViewModel @Inject constructor(
                 )
             }
         }
-        loadMissingMetaDetailsIfNeeded()
+        // Home can skip the list entirely. Start artwork and next-episode lookup with the sources.
+        val needsHomeMeta = homePlayback != null && _uiState.value.needsPlaybackMeta
+        viewModelScope.launch {
+            if (!needsHomeMeta) manualListOpened.first { it }
+            loadMissingMetaDetailsIfNeeded(needsHomeMeta)
+            manualListOpened.first { it }
+            // The direct auto-play overlay hides the list until it falls back to manual selection.
+            _uiState.first {
+                it.autoPlayDecided && !it.showDirectAutoPlayOverlay && !it.externalPlayerOverlayVisible
+            }
+            streamListShown = true
+            observeStreamBadges()
+        }
         loadStreams()
+    }
+
+    /** Home playback fell back to the manual stream list. */
+    fun onManualListOpened() {
+        manualListOpened.value = true
     }
 
     private fun SavedStateHandle.getOptionalString(key: String): String? {
@@ -405,10 +393,11 @@ class StreamScreenViewModel @Inject constructor(
             StreamScreenEvent.OnRefresh -> {
                 updateUiStateIfChanged {
                     it.copy(
+                        selectedAddonFilter = null,
+                        streamLimit = STREAM_FILTER_PAGE_SIZE,
                         isLoading = true,
                         error = null,
-                        selectedAddonFilter = null,
-                        filteredStreams = emptyList()
+                        streamsByFilter = emptyMap()
                     )
                 }
                 loadStreams(forceRefresh = true)
@@ -434,7 +423,6 @@ class StreamScreenViewModel @Inject constructor(
         streamLoadScope = null
         streamLoadJob = null
         streamBadgePresentationJob?.cancel()
-        streamBadgePresentationRequestId += 1
         updateUiStateIfChanged { it.copy(isLoading = false) }
     }
 
@@ -451,10 +439,6 @@ class StreamScreenViewModel @Inject constructor(
         streamLoadScope = null
         streamLoadJob = null
         streamBadgePresentationJob?.cancel()
-        streamBadgePresentationRequestId += 1
-        if (forceRefresh || _uiState.value.addonStreams.isEmpty()) {
-            badgedAddonNames = emptySet()
-        }
         sourceChipErrorDismissJob?.cancel()
         val newScope = kotlinx.coroutines.CoroutineScope(viewModelScope.coroutineContext + kotlinx.coroutines.SupervisorJob())
         streamLoadScope = newScope
@@ -530,7 +514,7 @@ class StreamScreenViewModel @Inject constructor(
                                 url = cached.url.takeIf { u -> u.isNotBlank() },
                                 title = title,
                                 streamName = cached.streamName,
-                                year = cached.year ?: year,
+                                year = it.year ?: cached.year,
                                 isExternal = false,
                                 isTorrent = isCachedTorrent,
                                 infoHash = cached.infoHash,
@@ -539,9 +523,9 @@ class StreamScreenViewModel @Inject constructor(
                                 contentId = contentId ?: videoId.substringBefore(":"),
                                 contentType = contentType,
                                 contentName = contentName ?: title,
-                                poster = poster,
-                                backdrop = backdrop,
-                                logo = logo,
+                                poster = it.poster,
+                                backdrop = it.backdrop,
+                                logo = it.logo,
                                 videoId = videoId,
                                 season = season,
                                 episode = episode,
@@ -727,19 +711,12 @@ class StreamScreenViewModel @Inject constructor(
                         )
                     }
 
-                    val currentFilter = stateSnapshot.selectedAddonFilter
-                    val fullFiltered = groupStreamsByProvider(if (currentFilter == null) {
-                        allStreams
-                    } else {
-                        allStreams.filter { it.addonName == currentFilter }
-                    })
-
                     ComputedSuccessState(
                         mergedAddonStreams = mergedAddonStreams,
                         allStreams = allStreams,
                         availableAddons = availableAddons,
                         selectedAutoPlayStream = selectedAutoPlayStream,
-                        fullFiltered = fullFiltered
+                        streamsByFilter = streamsByFilter(allStreams)
                     )
                 }
 
@@ -747,21 +724,12 @@ class StreamScreenViewModel @Inject constructor(
                     resolvedAutoPlayTarget = true
                 }
 
-                streamFilterFullList = computed.fullFiltered
-                val currentPageSize = _uiState.value.filteredStreams.size
-                val isFirstLoad = currentPageSize == 0
-                val paginatedStreams = if (isFirstLoad && computed.fullFiltered.size > STREAM_FILTER_PAGE_SIZE) {
-                    computed.fullFiltered.subList(0, STREAM_FILTER_PAGE_SIZE)
-                } else {
-                    computed.fullFiltered
-                }
-
                 updateUiStateIfChanged {
                     it.copy(
                         isLoading = false,
                         addonStreams = computed.mergedAddonStreams,
                         allStreams = computed.allStreams,
-                        filteredStreams = paginatedStreams,
+                        streamsByFilter = computed.streamsByFilter,
                         availableAddons = computed.availableAddons,
                         sourceChips = mergeSourceChipStatuses(
                             existing = it.sourceChips,
@@ -781,7 +749,7 @@ class StreamScreenViewModel @Inject constructor(
                         }
                     )
                 }
-                scheduleStreamBadgePresentation(computed.mergedAddonStreams)
+                if (streamListShown) observeStreamBadges()
             }
 
             if (shouldAttemptEmbeddedMetaStreamLookup()) {
@@ -853,21 +821,10 @@ class StreamScreenViewModel @Inject constructor(
                                 val updatedAllStreams = updatedGroups.flatMap { addonStreams ->
                                     addonStreams.streams
                                 }
-                                val currentFilter = state.selectedAddonFilter
-                                val fullFiltered = groupStreamsByProvider(if (currentFilter == null) {
-                                    updatedAllStreams
-                                } else {
-                                    updatedAllStreams.filter { it.addonName == currentFilter }
-                                })
-                                streamFilterFullList = fullFiltered
-                                val pageEnd = state.filteredStreams.size
-                                    .coerceAtLeast(STREAM_FILTER_PAGE_SIZE.coerceAtMost(fullFiltered.size))
-                                    .coerceAtMost(fullFiltered.size)
                                 state.copy(
                                     addonStreams = updatedGroups,
                                     allStreams = updatedAllStreams,
-                                    filteredStreams = if (pageEnd >= fullFiltered.size) fullFiltered
-                                        else fullFiltered.subList(0, pageEnd)
+                                    streamsByFilter = streamsByFilter(updatedAllStreams)
                                 )
                             }
                         }
@@ -1271,8 +1228,8 @@ class StreamScreenViewModel @Inject constructor(
         )
     }
 
-    private fun loadMissingMetaDetailsIfNeeded() {
-        val requiresMetadataLookup = genres.isNullOrBlank() || year.isNullOrBlank() || runtime == null
+    private fun loadMissingMetaDetailsIfNeeded(needsHomeMeta: Boolean) {
+        val requiresMetadataLookup = needsHomeMeta || genres.isNullOrBlank() || year.isNullOrBlank() || runtime == null
         val metaId = contentId ?: videoId.substringBefore(":")
         if (metaId.isBlank() || contentType.isBlank()) return
 
@@ -1346,37 +1303,11 @@ class StreamScreenViewModel @Inject constructor(
     }
 
     private fun filterByAddon(addonName: String?) {
-        streamFilterExpandJob?.cancel()
-        updateUiStateIfChanged { state ->
-            if (state.selectedAddonFilter == addonName) {
-                return@updateUiStateIfChanged state
-            }
-            val fullFiltered = groupStreamsByProvider(if (addonName == null) {
-                state.allStreams
-            } else {
-                state.allStreams.filter { it.addonName == addonName }
-            })
-            streamFilterFullList = fullFiltered
-            val paginatedStreams = if (fullFiltered.size > STREAM_FILTER_PAGE_SIZE) {
-                fullFiltered.subList(0, STREAM_FILTER_PAGE_SIZE)
-            } else {
-                fullFiltered
-            }
-            state.copy(
-                selectedAddonFilter = addonName,
-                filteredStreams = paginatedStreams
-            )
-        }
+        _uiState.update { it.selectAddon(addonName) }
     }
 
     fun expandFilteredStreamsIfNeeded() {
-        val current = _uiState.value.filteredStreams
-        val full = streamFilterFullList
-        if (current.size >= full.size) return
-        val nextEnd = (current.size + STREAM_FILTER_PAGE_SIZE).coerceAtMost(full.size)
-        updateUiStateIfChanged {
-            it.copy(filteredStreams = full.subList(0, nextEnd))
-        }
+        _uiState.update { it.expandStreams() }
     }
 
     suspend fun resolveStreamForPlayback(stream: Stream, saveLastLink: Boolean = true): StreamPlaybackInfo? {
@@ -1449,7 +1380,7 @@ class StreamScreenViewModel @Inject constructor(
                             fileIdx = resolved.fileIdx,
                             bingeGroup = resolved.bingeGroup,
                             contentLanguage = contentLanguage,
-                            year = year,
+                            year = resolved.year,
                             addonName = resolved.addonName,
                             addonLogo = resolved.addonLogo,
                             streamDescription = resolved.streamDescription
@@ -1642,11 +1573,12 @@ class StreamScreenViewModel @Inject constructor(
      */
     fun getStreamForPlayback(stream: Stream, saveLastLink: Boolean = true): StreamPlaybackInfo {
         cancelStreamsLoad()
+        val state = _uiState.value
         val playbackInfo = StreamPlaybackInfo(
             url = stream.getStreamUrl(),
-            title = _uiState.value.title,
+            title = state.title,
             streamName = stream.name ?: stream.addonName,
-            year = year,
+            year = state.year,
             isExternal = stream.isExternal(),
             isTorrent = stream.isTorrent(),
             infoHash = stream.getEffectiveInfoHash(),
@@ -1655,9 +1587,9 @@ class StreamScreenViewModel @Inject constructor(
             contentId = contentId ?: videoId.substringBefore(":"),  // Use explicit contentId or extract from videoId
             contentType = contentType,
             contentName = contentName ?: title,
-            poster = poster,
-            backdrop = backdrop,
-            logo = logo,
+            poster = state.poster,
+            backdrop = state.backdrop,
+            logo = state.logo,
             videoId = videoId,
             season = season,
             episode = episode,
@@ -1693,7 +1625,7 @@ class StreamScreenViewModel @Inject constructor(
                     fileIdx = playbackInfo.fileIdx,
                     bingeGroup = playbackInfo.bingeGroup,
                     contentLanguage = contentLanguage,
-                    year = year,
+                    year = playbackInfo.year,
                     audioDelayMs = playbackInfo.audioDelayMs,
                     audioDelayLanguage = playbackInfo.audioDelayLanguage,
                     addonName = playbackInfo.addonName,
@@ -2192,7 +2124,7 @@ class StreamScreenViewModel @Inject constructor(
         val allStreams: List<Stream>,
         val availableAddons: List<String>,
         val selectedAutoPlayStream: Stream?,
-        val fullFiltered: List<Stream>
+        val streamsByFilter: Map<String?, List<Stream>>
     )
 }
 

@@ -34,6 +34,7 @@ import com.nuvio.tv.domain.repository.AddonRepository
 import com.nuvio.tv.domain.repository.StreamRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -42,8 +43,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -141,16 +144,18 @@ class StreamRepositoryImpl @Inject constructor(
                 )
             }
         )
-    }
+    }.flowOn(Dispatchers.Default)
 
     override suspend fun getCachedStreamsFromAllAddons(
         type: String,
         videoId: String,
         season: Int?,
         episode: Int?
-    ): List<AddonStreams>? = streamSearchSessions.peek(
-        buildStreamSearchRequestKey(captureSourceConfiguration(), type, videoId, season, episode)
-    )
+    ): List<AddonStreams>? = withContext(Dispatchers.Default) {
+        streamSearchSessions.peek(
+            buildStreamSearchRequestKey(captureSourceConfiguration(), type, videoId, season, episode)
+        )
+    }
 
     private fun buildStreamSearchRequestKey(
         sourceConfiguration: StreamSourceConfigurationSnapshot,

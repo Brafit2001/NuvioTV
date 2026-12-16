@@ -475,7 +475,7 @@ internal class ParallelRangeDataSource(
                     freeBuffer(pool.pollFirst() ?: break)
                 }
             }
-            globalBufferPool.clear()
+            // Keep the queues reachable: a finishing worker may already hold one to recycle into.
             Log.d(TAG, "Cleared global buffer pool as all ParallelRangeDataSource instances are closed")
         }
     }
@@ -574,9 +574,10 @@ internal class ParallelRangeDataSource(
         if (com.nuvio.tv.ui.screens.settings.MemoryBudget.isLowRamTier) 2 else 4
 
     override fun open(dataSpec: DataSpec): Long {
+        val wasClosed = closed.getAndSet(false)
+        if (wasClosed) activeInstances.incrementAndGet()
         val isSubtitle = dataSpec.uri.getQueryParameter("nuvio_type") == "subtitle"
         if (isSubtitle) {
-            closed.set(false)
             resetLocalReadState()
 
             val cleanedUri = dataSpec.uri.buildUpon().clearQuery().let { builder ->
@@ -604,15 +605,12 @@ internal class ParallelRangeDataSource(
             return openLength
         }
 
-        val wasClosed = closed.get()
         val isReopen = !wasClosed &&
                        fallbackSource == null &&
                        originalDataSpec != null &&
                        originalDataSpec?.uri == dataSpec.uri &&
                        position == dataSpec.position &&
                        totalFileLength != C.LENGTH_UNSET.toLong()
-
-        closed.set(false)
 
         if (isReopen) {
             position = dataSpec.position
@@ -1140,33 +1138,34 @@ internal class ParallelRangeDataSource(
         val activeSession = session ?: return
 
         enforceSessionCap(activeSession, protectIndex = chunkIndex, poolCap = maxPoolSize)
-        activeSession.futures.computeIfAbsent(chunkIndex) {
-            val future = CompletableFuture<DownloadedChunk>()
-            activeSession.touch(chunkIndex)
-            Log.d(TAG, "Scheduling chunk $chunkIndex")
-            sharedExecutor.execute {
-                try {
-                    if (!future.isCancelled && !activeSession.abandoned.get()) {
-                        val result = downloadChunk(activeSession, chunkIndex, future)
-                        if (!future.complete(result)) {
-                            releaseBuffer(result.buffer)
-                        }
-                    } else if (future.isCancelled) {
-
-                    } else {
-                        future.completeExceptionally(IOException("Session abandoned"))
+        if (activeSession.abandoned.get() || activeSession.futures.containsKey(chunkIndex)) return
+        // Publish before starting work so teardown can always cancel or release the result.
+        val future = CompletableFuture<DownloadedChunk>()
+        if (activeSession.futures.putIfAbsent(chunkIndex, future) != null) return
+        if (activeSession.abandoned.get()) {
+            evictFuture(activeSession, chunkIndex, poolCap = 0)
+            return
+        }
+        activeSession.touch(chunkIndex)
+        Log.d(TAG, "Scheduling chunk $chunkIndex")
+        sharedExecutor.execute {
+            try {
+                if (!future.isCancelled && !activeSession.abandoned.get()) {
+                    val result = downloadChunk(activeSession, chunkIndex, future)
+                    if (!future.complete(result)) {
+                        releaseBuffer(result.buffer)
                     }
-                } catch (e: Exception) {
-                    future.completeExceptionally(e)
-                } catch (e: OutOfMemoryError) {
-
-                    drainIdleBuffers(activeSession.chunkSize)
-                    future.completeExceptionally(
-                        IOException("Native chunk buffer allocation failed (out of memory)", e)
-                    )
+                } else if (!future.isCancelled) {
+                    future.completeExceptionally(IOException("Session abandoned"))
                 }
+            } catch (e: Exception) {
+                future.completeExceptionally(e)
+            } catch (e: OutOfMemoryError) {
+                drainIdleBuffers(activeSession.chunkSize)
+                future.completeExceptionally(
+                    IOException("Native chunk buffer allocation failed (out of memory)", e)
+                )
             }
-            future
         }
     }
 

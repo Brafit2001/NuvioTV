@@ -49,7 +49,7 @@ class ProfileManagerRemovedProfileDataTest {
         }
         factory = mockk(relaxed = true)
         credentialStore = mockk(relaxed = true)
-        manager = ProfileManager(profileDataStore, factory, setOf(credentialStore), context)
+        manager = ProfileManager(profileDataStore, factory, { setOf(credentialStore) }, context)
     }
 
     @After

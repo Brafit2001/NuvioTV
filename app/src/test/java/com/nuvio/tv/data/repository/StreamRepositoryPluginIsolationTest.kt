@@ -40,6 +40,21 @@ import retrofit2.Response
 
 class StreamRepositoryPluginIsolationTest {
     @Test
+    fun `search and cache prepare addon configuration off the caller thread`() = runBlocking {
+        val harness = newHarness(emptyList())
+        val caller = Thread.currentThread()
+        val onCaller = mutableListOf<Boolean>()
+        every { harness.addonRepository.getInstalledAddons() } answers {
+            onCaller += Thread.currentThread() === caller
+            flowOf(listOf(compatibleAddon()))
+        }
+
+        harness.repository.getStreamsFromAllAddons("movie", "tt1341338", null, null).toList()
+        harness.repository.getCachedStreamsFromAllAddons("movie", "tt1341338", null, null)
+        assertEquals(listOf(false, false), onCaller)
+    }
+
+    @Test
     fun `addon results arrive while plugin TMDB lookup is pending`() = runBlocking {
         val harness = newHarness(listOf(compatibleScraper()))
         val tmdbResult = CompletableDeferred<String?>()

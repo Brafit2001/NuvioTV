@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.LaunchedEffect
@@ -29,6 +28,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -38,7 +38,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -79,6 +78,7 @@ import coil3.request.ImageRequest
 import coil3.request.CachePolicy
 import coil3.request.crossfade
 import com.nuvio.tv.ui.util.localizedGenreLabel
+import com.nuvio.tv.ui.util.animatedWidth
 import com.nuvio.tv.ui.util.recompositionHighlighter
 import com.nuvio.tv.domain.model.PLACEHOLDER_IMAGE_URL
 import com.nuvio.tv.ui.util.rememberLongPressKeyTracker
@@ -184,13 +184,14 @@ fun ContentCard(
 
     // Only pay the animation cost on the card that is actually focused/expanding.
     // Unfocused cards snap directly to baseCardWidth — no animation state overhead.
-    val animatedCardWidth = when {
-        !effectiveExpandEnabled -> baseCardWidth
-        !isFocused && !isBackdropExpanded -> baseCardWidth
+    // The width is read while measuring (Modifier.animatedWidth), so the animation re-lays out
+    // the card each frame instead of recomposing it.
+    val cardWidthState = when {
+        !effectiveExpandEnabled -> rememberUpdatedState(baseCardWidth)
+        !isFocused && !isBackdropExpanded -> rememberUpdatedState(baseCardWidth)
         else -> {
             val targetCardWidth = if (isBackdropExpanded) expandedCardWidth else baseCardWidth
-            val width by animateDpAsState(targetValue = targetCardWidth, label = "contentCardWidth")
-            width
+            animateDpAsState(targetValue = targetCardWidth, label = "contentCardWidth")
         }
     }
     val metaTokensContext = LocalContext.current
@@ -232,19 +233,16 @@ fun ContentCard(
     Column(
         horizontalAlignment = Alignment.Start,
         modifier = modifier
-            .width(animatedCardWidth)
+            .animatedWidth(cardWidthState)
             .recompositionHighlighter()
     ) {
         val context = LocalContext.current
         val density = LocalDensity.current
-        // Keep decode size stable during width animation to avoid recreating requests/painters every frame.
-        val maxRequestCardWidth = if (effectiveExpandEnabled) {
-            maxOf(baseCardWidth, expandedCardWidth)
-        } else {
-            baseCardWidth
-        }
-        val requestWidthPx = remember(maxRequestCardWidth, density) {
-            with(density) { maxRequestCardWidth.roundToPx() }.coerceAtLeast(1)
+        // Decode at the width of the image actually shown (poster or expanded backdrop). It follows
+        // the expanded flag, not the animated width, so the request is not rebuilt per frame.
+        val requestCardWidth = if (isBackdropExpanded) expandedCardWidth else baseCardWidth
+        val requestWidthPx = remember(requestCardWidth, density) {
+            with(density) { requestCardWidth.roundToPx() }.coerceAtLeast(1)
         }
         val requestHeightPx = remember(baseCardHeight, density) {
             with(density) { baseCardHeight.roundToPx() }.coerceAtLeast(1)
@@ -393,7 +391,6 @@ fun ContentCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(baseCardHeight)
-                    .clip(cardShape)
                     .nuvioCardDepth(
                         shape = cardShape,
                         surface = CardDepthSurface.POSTERS,
@@ -622,7 +619,7 @@ fun ContentCard(
         // expanded state share a single Column with a fixed minimum height
         // so the row never shifts vertically during the expand transition.
         if (showLabels) {
-            Box(modifier = Modifier.fillMaxWidth().clipToBounds().graphicsLayer {}) {
+            Box(modifier = Modifier.fillMaxWidth().clipToBounds()) {
             Column(
                 modifier = Modifier
                     .then(if (isBackdropExpanded && !globalLandscape) Modifier.requiredWidth(expandedCardWidth) else Modifier.fillMaxWidth())
@@ -633,14 +630,7 @@ fun ContentCard(
                         } else Modifier
                     )
             ) {
-                // Landscape cards don't change width on expand, so crossfade between
-                // the normal label and the expanded description instead of relying on
-                // the width animation to reveal content.
-                androidx.compose.animation.Crossfade(
-                    targetState = isBackdropExpanded,
-                    animationSpec = tween(durationMillis = if (globalLandscape) 250 else 0),
-                    label = "expandedLabelCrossfade"
-                ) { expanded ->
+                val labels: @Composable (Boolean) -> Unit = { expanded ->
                 if (expanded) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                     val ageRating = item.ageRating?.trim()?.takeIf { it.isNotBlank() }
@@ -724,7 +714,21 @@ fun ContentCard(
                     }
                     } // Column (collapsed)
                 }
-                } // Crossfade
+                }
+                // Landscape cards don't change width on expand, so crossfade between
+                // the normal label and the expanded description instead of relying on
+                // the width animation to reveal content. Without expansion the card is
+                // never expanded, so it skips the Crossfade.
+                if (effectiveExpandEnabled) {
+                    androidx.compose.animation.Crossfade(
+                        targetState = isBackdropExpanded,
+                        animationSpec = tween(durationMillis = if (globalLandscape) 250 else 0),
+                        label = "expandedLabelCrossfade",
+                        content = labels
+                    )
+                } else {
+                    labels(false)
+                }
             }
             } // Box clipToBounds
         }

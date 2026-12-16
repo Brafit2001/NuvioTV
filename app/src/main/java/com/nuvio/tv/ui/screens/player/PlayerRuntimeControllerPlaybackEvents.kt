@@ -427,16 +427,29 @@ internal fun PlayerRuntimeController.startProgressUpdates() {
                         durationMs = effectiveDuration
                     )
                     val wasEnded = _uiState.value.playbackEnded
+                    val bufferingNow = if (naturalEnded) false else (!firstFrameReady || cacheBuffering)
                     _uiState.update { state ->
-                        state.copy(
-                            isPlaying = playingNow,
-                            isBuffering = if (naturalEnded) false else (!firstFrameReady || cacheBuffering),
-                            showLoadingOverlay = if (state.loadingOverlayEnabled) !firstFrameReady else false,
-                            // Snap the loading-logo fill to 100% once playback is
-                            // ready so the logo finishes filling on dismissal.
-                            loadingProgress = if (firstFrameReady && state.loadingProgress != null) 1f else state.loadingProgress,
-                            playbackEnded = naturalEnded
-                        )
+                        val showLoadingOverlay = if (state.loadingOverlayEnabled) !firstFrameReady else false
+                        // Snap the loading-logo fill to 100% once playback is
+                        // ready so the logo finishes filling on dismissal.
+                        val loadingProgress = if (firstFrameReady && state.loadingProgress != null) 1f else state.loadingProgress
+                        // Most ticks change nothing; keep the state instead of copying it.
+                        if (state.isPlaying == playingNow &&
+                            state.isBuffering == bufferingNow &&
+                            state.showLoadingOverlay == showLoadingOverlay &&
+                            state.loadingProgress == loadingProgress &&
+                            state.playbackEnded == naturalEnded
+                        ) {
+                            state
+                        } else {
+                            state.copy(
+                                isPlaying = playingNow,
+                                isBuffering = bufferingNow,
+                                showLoadingOverlay = showLoadingOverlay,
+                                loadingProgress = loadingProgress,
+                                playbackEnded = naturalEnded
+                            )
+                        }
                     }
                     // libmpv has no Media3 listener callbacks. Keep Android's active media
                     // session in sync with the state sampled by this existing progress tick.

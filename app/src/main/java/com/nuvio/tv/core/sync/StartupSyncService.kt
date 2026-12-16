@@ -63,7 +63,8 @@ class StartupSyncService @Inject constructor(
     private val profileSettingsSyncService: ProfileSettingsSyncService,
     private val providerCredentialSyncService: ProviderCredentialSyncService,
     private val profileSyncService: ProfileSyncService,
-    private val pluginManager: PluginManager,
+    // Lazy: plugin sync runs later on IO; building PluginManager (and its HTTP clients) isn't needed up front.
+    private val pluginManagerLazy: dagger.Lazy<PluginManager>,
     private val addonRepository: AddonRepositoryImpl,
     private val watchProgressRepository: WatchProgressRepositoryImpl,
     private val libraryRepository: LibraryRepositoryImpl,
@@ -657,6 +658,8 @@ class StartupSyncService @Inject constructor(
         )
         pluginSyncScheduler.enqueue(profileId)
     }
+
+    private val pluginManager: PluginManager get() = pluginManagerLazy.get()
 
     private suspend fun pullPlugins(profileId: Int, generation: Int) {
         if (!authManager.isAuthenticated) return

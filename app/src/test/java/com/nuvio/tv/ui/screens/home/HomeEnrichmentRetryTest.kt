@@ -16,10 +16,12 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
@@ -27,6 +29,7 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -264,6 +267,23 @@ class HomeEnrichmentRetryTest {
 
         assertEquals("external already resolved, so it is not fetched again", 0, calls.get())
         coVerify(exactly = 0) { tmdbMetadataService.fetchEnrichment(any(), any(), any()) }
+    }
+
+    @Test
+    fun `focusing an enriched item collects detail metadata off the focus thread`() = runBlocking {
+        val collector = CompletableDeferred<Thread>()
+        val repository = newMetaRepository()
+        coEvery { repository.getMetaFromAllAddons(any(), eq(itemId), isNull()) } returns flow {
+            collector.complete(Thread.currentThread())
+            emit(NetworkResult.Error("no details"))
+        }
+        val viewModel = newViewModel(repository)
+        viewModel.prefetchedExternalMetaIds.add(itemId)
+        viewModel.seedCatalog(item(itemId))
+
+        viewModel.onItemFocusPipeline(item(itemId))
+
+        assertNotSame(Thread.currentThread(), withTimeout(5_000) { collector.await() })
     }
 
     @Test

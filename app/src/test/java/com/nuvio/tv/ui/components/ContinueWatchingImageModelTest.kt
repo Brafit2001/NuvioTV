@@ -1,6 +1,10 @@
 package com.nuvio.tv.ui.components
 
+import android.content.Context
+import coil3.request.transformations
+import com.nuvio.tv.core.image.CustomPosterFallbackInterceptor
 import com.nuvio.tv.domain.model.ContinueWatchingCardStyle
+import io.mockk.mockk
 import com.nuvio.tv.domain.model.WatchProgress
 import com.nuvio.tv.ui.screens.home.ContinueWatchingItem
 import com.nuvio.tv.ui.screens.home.NextUpInfo
@@ -234,5 +238,16 @@ class ContinueWatchingImageModelTest {
                 preferPosterArtwork = false
             )
         )
+    }
+
+    @Test
+    fun `prefetched thumbnail carries the original poster and one spoiler transformation`() {
+        val item = nextUp(thumbnail = "thumb.jpg").copy(originalPoster = "original.jpg")
+        val request = continueWatchingImageRequest(
+            mockk<Context>(relaxed = true), item, "thumb.jpg", 288, 162, shouldBlur = true
+        )
+
+        assertEquals("original.jpg", request.memoryCacheKeyExtras[CustomPosterFallbackInterceptor.FALLBACK_URL_KEY])
+        assertEquals(1, request.transformations.size)
     }
 }

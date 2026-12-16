@@ -8,22 +8,19 @@ import androidx.media3.container.Mp4Box
 import androidx.media3.extractor.GaplessInfoHolder
 import androidx.media3.extractor.mp4.BoxParser
 import androidx.media3.extractor.mp4.TrackSampleTable
-import com.nuvio.tv.core.network.NoDelaySocketFactory
+import com.nuvio.tv.ui.screens.player.PlayerPlaybackNetworking
 import com.nuvio.tv.ui.screens.player.SubtitleSyncCue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.Call
 import okhttp3.Callback
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.util.ArrayDeque
@@ -65,7 +62,6 @@ internal object EmbeddedSubtitleTimelineLoader {
     private const val MIN_INDEXED_SPAN_MS = 30_000L
     private const val MAX_CACHE_ENTRIES = 2
     private const val NEGATIVE_CACHE_TTL_MS = 120_000L
-    private const val MAX_MP4_MOOV_BYTES = 24 * 1024 * 1024
     private const val MAX_MP4_TOP_LEVEL_BOXES = 64
     private const val MP4_BOX_HEADER_BYTES = 16
 
@@ -109,14 +105,13 @@ internal object EmbeddedSubtitleTimelineLoader {
     private const val ID_CUE_TRACK = 0xF7L
     private const val ID_CUE_DURATION = 0xB2L
 
-    private val httpClient = OkHttpClient.Builder()
-        .socketFactory(NoDelaySocketFactory)
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .callTimeout(5, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .build()
+    private val httpClient by lazy {
+        PlayerPlaybackNetworking.sideRequestHttpClient(
+            connectTimeoutSeconds = 3,
+            readTimeoutSeconds = 4,
+            callTimeoutSeconds = 5,
+        )
+    }
 
     private val cacheLock = Any()
     private val cache = object : LinkedHashMap<String, CachedLoadResult>(
@@ -129,18 +124,6 @@ internal object EmbeddedSubtitleTimelineLoader {
         ): Boolean = size > MAX_CACHE_ENTRIES
     }
     private val inFlight = mutableMapOf<String, CompletableDeferred<IndexedEmbeddedTimeline?>>()
-
-    /**
-     * Starts loading the index in [scope] so a later [load] finds it cached or joins the
-     * in-flight download instead of starting from zero when AutoSync runs.
-     */
-    fun prefetch(
-        scope: CoroutineScope,
-        sourceUrl: String,
-        sourceHeaders: Map<String, String> = emptyMap(),
-    ) {
-        scope.launch { load(sourceUrl, sourceHeaders) }
-    }
 
     suspend fun load(
         sourceUrl: String,
@@ -479,7 +462,7 @@ internal object EmbeddedSubtitleTimelineLoader {
             stats = stats,
         ) ?: return null
 
-        if (moovLocation.size <= 0L || moovLocation.size > MAX_MP4_MOOV_BYTES.toLong()) {
+        if (moovLocation.size <= 0L || moovLocation.size > stats.maxBytes) {
             return null
         }
         if (moovLocation.size > Int.MAX_VALUE.toLong()) {

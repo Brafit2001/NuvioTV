@@ -43,6 +43,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import com.nuvio.tv.R
+import com.nuvio.tv.core.image.CustomPosterFallbackInterceptor
 import com.nuvio.tv.domain.model.CardDepthSurface
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -85,7 +86,6 @@ import com.nuvio.tv.domain.model.ContinueWatchingCardStyle
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.text.TextStyle
 import com.nuvio.tv.domain.model.CardDepthStyle
@@ -416,7 +416,8 @@ internal fun continueWatchingShouldBlur(
     item: ContinueWatchingItem,
     blurUnwatchedEpisodes: Boolean,
     useEpisodeThumbnails: Boolean,
-    preferPosterArtwork: Boolean = false
+    preferPosterArtwork: Boolean = false,
+    model: String? = continueWatchingImageModel(item, useEpisodeThumbnails, preferPosterArtwork)
 ): Boolean {
     if (!blurUnwatchedEpisodes || !useEpisodeThumbnails) return false
     if (item is ContinueWatchingItem.InProgress && item.progress.isCompleted()) return false
@@ -424,17 +425,34 @@ internal fun continueWatchingShouldBlur(
         is ContinueWatchingItem.InProgress -> item.episodeThumbnail
         is ContinueWatchingItem.NextUp -> item.info.thumbnail
     }?.trim()?.takeIf { it.isNotBlank() } ?: return false
-    val resolved = continueWatchingImageModel(item, useEpisodeThumbnails, preferPosterArtwork)
-    return resolved?.trim() == thumbnail
+    return model == thumbnail
 }
 
-// Builds the Coil memory-cache key that the card and prefetch must share, including the blur suffix, so the prefetch is not wasted.
-internal fun continueWatchingImageCacheKey(
+private val ContinueWatchingItem.fallbackPoster: String?
+    get() = when (this) {
+        is ContinueWatchingItem.InProgress -> originalPoster
+        is ContinueWatchingItem.NextUp -> originalPoster
+    }
+
+internal fun continueWatchingImageRequest(
+    context: android.content.Context,
+    item: ContinueWatchingItem,
     model: String?,
     widthPx: Int,
     heightPx: Int,
     shouldBlur: Boolean
-): String = "${model}_${widthPx}x${heightPx}_blur${shouldBlur}"
+): ImageRequest = ImageRequest.Builder(context)
+    .data(model)
+    .memoryCacheKey("${model}_${widthPx}x${heightPx}_blur${shouldBlur}")
+    .size(width = widthPx, height = heightPx)
+    .apply {
+        if (shouldBlur) transformations(com.nuvio.tv.ui.util.BlurTransformation())
+        val fallback = item.fallbackPoster
+        if (!fallback.isNullOrBlank() && fallback != model) {
+            memoryCacheKeyExtra(CustomPosterFallbackInterceptor.FALLBACK_URL_KEY, fallback)
+        }
+    }
+    .build()
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -565,7 +583,7 @@ fun ContinueWatchingCard(
         with(density) { imageHeight.roundToPx() }.coerceAtLeast(1)
     }
     val shouldBlur =
-        continueWatchingShouldBlur(item, blurUnwatchedEpisodes, effectiveEpisodeThumbnails, usePosterArtwork)
+        continueWatchingShouldBlur(item, blurUnwatchedEpisodes, effectiveEpisodeThumbnails, usePosterArtwork, effectiveImageModel)
 
     val baseTitleStyle = MaterialTheme.typography.titleSmall
     val titleStyle = remember(baseTitleStyle, isPosterStyle, posterTitleOverride) {
@@ -589,28 +607,8 @@ fun ContinueWatchingCard(
             titleMarqueeActive = true
         }
     }
-    val imageRequest = remember(effectiveImageModel, requestWidthPx, requestHeightPx, shouldBlur) {
-        val builder = ImageRequest.Builder(context)
-            .data(effectiveImageModel)
-            .memoryCacheKey(
-                continueWatchingImageCacheKey(
-                    effectiveImageModel, requestWidthPx, requestHeightPx, shouldBlur
-                )
-            )
-            .size(width = requestWidthPx, height = requestHeightPx)
-            .apply {
-                if (shouldBlur) transformations(com.nuvio.tv.ui.util.BlurTransformation())
-            }
-        val fallbackUrl = when (item) {
-            is ContinueWatchingItem.InProgress -> item.originalPoster
-            is ContinueWatchingItem.NextUp -> item.originalPoster
-        }
-        if (!fallbackUrl.isNullOrBlank() && fallbackUrl != effectiveImageModel) {
-            builder.memoryCacheKeyExtras(
-                mapOf(com.nuvio.tv.core.image.CustomPosterFallbackInterceptor.FALLBACK_URL_KEY to fallbackUrl)
-            )
-        }
-        builder.build()
+    val imageRequest = remember(context, effectiveImageModel, item.fallbackPoster, requestWidthPx, requestHeightPx, shouldBlur) {
+        continueWatchingImageRequest(context, item, effectiveImageModel, requestWidthPx, requestHeightPx, shouldBlur)
     }
 
     val bgColor = NuvioTheme.colors.Background
@@ -680,7 +678,6 @@ fun ContinueWatchingCard(
             WideCardContent(
                 imageRequest = imageRequest,
                 effectiveImageModel = effectiveImageModel,
-                shouldBlur = shouldBlur,
                 backgroundPainter = backgroundPainter,
                 stripWidth = artworkWidth,
                 stripHeight = imageHeight,
@@ -926,7 +923,6 @@ fun ContinueWatchingCard(
 private fun WideCardContent(
     imageRequest: ImageRequest,
     effectiveImageModel: String?,
-    shouldBlur: Boolean,
     backgroundPainter: Painter,
     stripWidth: Dp,
     stripHeight: Dp,
@@ -969,9 +965,7 @@ private fun WideCardContent(
                 AsyncImage(
                     model = imageRequest,
                     contentDescription = null,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .then(if (shouldBlur) Modifier.blur(12.dp) else Modifier),
+                    modifier = Modifier.fillMaxSize(),
                     placeholder = backgroundPainter,
                     error = backgroundPainter,
                     fallback = backgroundPainter,

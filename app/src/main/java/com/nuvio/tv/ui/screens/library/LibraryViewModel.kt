@@ -36,6 +36,10 @@ import android.content.Context
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -190,8 +194,14 @@ class LibraryViewModel @Inject constructor(
     private var cloudRefreshJob: Job? = null
     private var selectedSortOverride: Pair<Int, LibrarySortOption>? = null
 
+    // Filtering, facet counts and sorting a large library are too slow for the main thread.
+    // Tests swap in their main test dispatcher to keep the pipeline deterministic.
+    internal var visibleItemsDispatcher: CoroutineDispatcher = Dispatchers.Default
+    private val itemsLoading = MutableStateFlow(true)
+
     init {
         posterOptions.bind(viewModelScope)
+        observeVisibleItems()
         observeLayoutPreferences()
         observeLibraryData()
         observeProviderSortOrder()
@@ -206,17 +216,13 @@ class LibraryViewModel @Inject constructor(
             watchProgressRepository.observeWatchedMovieIds()
                 .collect { ids ->
                     _watchedMovieIds.value = ids
-                    _uiState.update { current ->
-                        current.copy(watchedMovieIds = ids).withVisibleItems()
-                    }
+                    _uiState.update { current -> current.copy(watchedMovieIds = ids) }
                 }
         }
         viewModelScope.launch {
             watchedSeriesStateHolder.fullyWatchedSeriesIds
                 .collect { ids ->
-                    _uiState.update { current ->
-                        current.copy(watchedSeriesIds = ids).withVisibleItems()
-                    }
+                    _uiState.update { current -> current.copy(watchedSeriesIds = ids) }
                 }
         }
     }
@@ -248,8 +254,7 @@ class LibraryViewModel @Inject constructor(
 
     fun onSelectTypeTab(tab: LibraryTypeTab) {
         _uiState.update { current ->
-            val updated = current.copy(selectedTypeTab = tab)
-            updated.withVisibleItems()
+            current.copy(selectedTypeTab = tab)
         }
         viewModelScope.launch {
             libraryPreferences.setLastSelectedType(tab.key)
@@ -258,8 +263,7 @@ class LibraryViewModel @Inject constructor(
 
     fun onSelectListTab(listKey: String) {
         _uiState.update { current ->
-            val updated = current.copy(selectedListKey = listKey)
-            updated.withVisibleItems()
+            current.copy(selectedListKey = listKey)
         }
         viewModelScope.launch {
             libraryPreferences.setLastSelectedList(listKey)
@@ -268,22 +272,19 @@ class LibraryViewModel @Inject constructor(
 
     fun onSelectGenre(key: String?) {
         _uiState.update { current ->
-            val updated = current.copy(selectedGenre = key)
-            updated.withVisibleItems()
+            current.copy(selectedGenre = key)
         }
     }
 
     fun onSelectYear(key: String?) {
         _uiState.update { current ->
-            val updated = current.copy(selectedYear = key)
-            updated.withVisibleItems()
+            current.copy(selectedYear = key)
         }
     }
 
     fun onSelectWatchedFilter(filter: LibraryWatchedFilter) {
         _uiState.update { current ->
-            val updated = current.copy(selectedWatchedFilter = filter)
-            updated.withVisibleItems()
+            current.copy(selectedWatchedFilter = filter)
         }
     }
 
@@ -296,11 +297,10 @@ class LibraryViewModel @Inject constructor(
             } else {
                 current.sortSelectionVersion
             }
-            val updated = current.copy(
+            current.copy(
                 selectedSortOption = option,
                 sortSelectionVersion = nextVersion
             )
-            updated.withVisibleItems()
         }
         viewModelScope.launch {
             if (profileManager.activeProfileId.value == profileId) libraryPreferences.setSortOption(option.key)
@@ -313,7 +313,7 @@ class LibraryViewModel @Inject constructor(
                 profileId to Triple(state.sourceMode.takeIf { state.isTrackingAuthenticated },
                     state.selectedListKey, state.selectedSortOption)
             }.distinctUntilChanged().collectLatest { (profileId, selection) ->
-                _uiState.update { it.copy(providerSortOrder = null).withVisibleItems() }
+                _uiState.update { it.copy(providerSortOrder = null) }
                 val (source, listKey, sortOption) = selection
                 if (source == null || listKey == null) return@collectLatest
                 val sorter = source.providerId?.let(trackingProviderRegistry::provider)?.listSorter ?: return@collectLatest
@@ -332,7 +332,7 @@ class LibraryViewModel @Inject constructor(
                                 current.selectedSortOption != sortOption) current else current.copy(
                                 providerSortOrder = keys?.let { LibraryProviderOrder(source, listKey, sortOption,
                                     it.withIndex().associate { (index, key) -> key to index }) }
-                            ).withVisibleItems()
+                            )
                         }
                     }
                 } catch (error: CancellationException) {
@@ -720,10 +720,35 @@ class LibraryViewModel @Inject constructor(
                         manageSelectedListKey = nextManageSelected,
                         isNuvioAccount = isNuvioAccount,
                         isTrackingAuthenticated = isTrackingAuthenticated,
-                        isSyncing = isSyncing,
-                        isLoading = isSyncing && items.isEmpty()
+                        isSyncing = isSyncing
                     )
-                    updated.withVisibleItems().withVisibleCloudItems()
+                    updated.withVisibleCloudItems()
+                }
+                // After the items: isLoading only clears together with the grid computed from them.
+                itemsLoading.value = isSyncing && items.isEmpty()
+            }
+        }
+    }
+
+    private fun observeVisibleItems() {
+        viewModelScope.launch {
+            combine(_uiState.map { it.visibleItemsInputs() }.distinctUntilChanged(), itemsLoading) { inputs, loading ->
+                inputs to loading
+            }.mapLatest { (inputs, loading) ->
+                Triple(inputs, loading, withContext(visibleItemsDispatcher) { computeVisibleItems(inputs) })
+            }.collect { (inputs, loading, result) ->
+                _uiState.update { current ->
+                    // Stale result: the newer inputs are already being computed.
+                    if (current.visibleItemsInputs() != inputs) current
+                    else current.copy(
+                        visibleItems = result.visibleItems,
+                        availableTypeTabs = result.typeTabs,
+                        availableGenres = result.genres,
+                        availableYears = result.years,
+                        selectedGenre = result.selectedGenre,
+                        selectedYear = result.selectedYear,
+                        isLoading = loading
+                    )
                 }
             }
         }
@@ -757,7 +782,7 @@ class LibraryViewModel @Inject constructor(
                 .collectLatest { pattern ->
                     _uiState.update { current ->
                         if (current.customPosterUrlPattern == pattern) current
-                        else current.copy(customPosterUrlPattern = pattern).withVisibleItems()
+                        else current.copy(customPosterUrlPattern = pattern)
                     }
                 }
         }
@@ -767,7 +792,7 @@ class LibraryViewModel @Inject constructor(
                 .collectLatest { screens ->
                     _uiState.update { current ->
                         if (current.customPosterEnabledScreens == screens) current
-                        else current.copy(customPosterEnabledScreens = screens).withVisibleItems()
+                        else current.copy(customPosterEnabledScreens = screens)
                     }
                 }
         }
@@ -905,16 +930,63 @@ class LibraryViewModel @Inject constructor(
     private fun LibraryEntry.extractYear(): String? =
         releaseInfo?.let { YEAR_REGEX.find(it)?.value }
 
-    private fun LibraryUiState.withVisibleItems(): LibraryUiState {
+    /** Everything the saved grid depends on. Watched ids only count when the watched filter reads them. */
+    private data class VisibleItemsInputs(
+        val sourceMode: LibrarySourceMode,
+        val allItems: List<LibraryEntry>,
+        val selectedListKey: String?,
+        val selectedTypeKey: String?,
+        val selectedGenre: String?,
+        val selectedYear: String?,
+        val selectedWatchedFilter: LibraryWatchedFilter,
+        val watchedMovieIds: Set<String>,
+        val watchedSeriesIds: Set<String>,
+        val selectedSortOption: LibrarySortOption,
+        val providerSortOrder: LibraryProviderOrder?,
+        val customPosterUrlPattern: String,
+        val customPosterEnabledScreens: Set<com.nuvio.tv.core.poster.CustomPosterScreen>
+    )
+
+    private class VisibleItemsResult(
+        val visibleItems: List<LibraryEntry>,
+        val typeTabs: List<LibraryTypeTab>,
+        val genres: List<FilterOption>,
+        val years: List<FilterOption>,
+        val selectedGenre: String?,
+        val selectedYear: String?
+    )
+
+    private fun LibraryUiState.visibleItemsInputs(): VisibleItemsInputs {
+        val usesWatched = selectedWatchedFilter != LibraryWatchedFilter.ALL
+        return VisibleItemsInputs(
+            sourceMode = sourceMode,
+            allItems = allItems,
+            selectedListKey = selectedListKey,
+            selectedTypeKey = selectedTypeTab?.key,
+            selectedGenre = selectedGenre,
+            selectedYear = selectedYear,
+            selectedWatchedFilter = selectedWatchedFilter,
+            watchedMovieIds = if (usesWatched) watchedMovieIds else emptySet(),
+            watchedSeriesIds = if (usesWatched) watchedSeriesIds else emptySet(),
+            selectedSortOption = selectedSortOption,
+            providerSortOrder = providerSortOrder,
+            customPosterUrlPattern = customPosterUrlPattern,
+            customPosterEnabledScreens = customPosterEnabledScreens
+        )
+    }
+
+    private fun computeVisibleItems(input: VisibleItemsInputs): VisibleItemsResult = with(input) {
         val listFiltered = if (sourceMode.providerId != null) {
             val listKey = selectedListKey ?: ""
             allItems.filter { entry -> entry.listKeys.contains(listKey) }
         } else {
             allItems
         }
+        // Parse each release year once instead of in every filter pass and sort comparison.
+        val yearOf = java.util.IdentityHashMap<LibraryEntry, String?>(listFiltered.size)
+        listFiltered.forEach { yearOf[it] = it.extractYear() }
 
         // Step 2: Type filter
-        val selectedTypeKey = selectedTypeTab?.key
         val typeFiltered = listFiltered.filter { entry ->
             selectedTypeKey == null ||
                 selectedTypeKey == LibraryTypeTab.ALL_KEY ||
@@ -932,7 +1004,7 @@ class LibraryViewModel @Inject constructor(
 
         // Step 4: Year filter
         val yearFiltered = if (selectedYear != null) {
-            genreFiltered.filter { entry -> entry.extractYear() == selectedYear }
+            genreFiltered.filter { entry -> yearOf[entry] == selectedYear }
         } else {
             genreFiltered
         }
@@ -956,7 +1028,7 @@ class LibraryViewModel @Inject constructor(
 
         // Genre counts: from typeFiltered (after list+type), applying year filter but NOT genre filter
         val itemsForGenreCounts = if (selectedYear != null) {
-            typeFiltered.filter { it.extractYear() == selectedYear }
+            typeFiltered.filter { yearOf[it] == selectedYear }
         } else {
             typeFiltered
         }
@@ -983,7 +1055,7 @@ class LibraryViewModel @Inject constructor(
         }
         val yearCounts = mutableMapOf<String, Int>()
         itemsForYearCounts.forEach { entry ->
-            val year = entry.extractYear() ?: return@forEach
+            val year = yearOf[entry] ?: return@forEach
             yearCounts[year] = (yearCounts[year] ?: 0) + 1
         }
         val yearOptions = yearCounts.entries
@@ -993,7 +1065,7 @@ class LibraryViewModel @Inject constructor(
         // Type tab counts: from listFiltered, applying genre+year filters
         val itemsForTypeCounts = listFiltered.filter { entry ->
             val genreMatch = selectedGenre == null || entry.genres.any { it.equals(selectedGenre, ignoreCase = true) }
-            val yearMatch = selectedYear == null || entry.extractYear() == selectedYear
+            val yearMatch = selectedYear == null || yearOf[entry] == selectedYear
             genreMatch && yearMatch
         }
 
@@ -1022,23 +1094,17 @@ class LibraryViewModel @Inject constructor(
                     .thenBy { it.id }
             )
             LibrarySortOption.RELEASED_DESC -> watchedFiltered.sortedWith(
-                providerOrder ?: compareByDescending<LibraryEntry> { it.extractYear() }
+                providerOrder ?: compareByDescending<LibraryEntry> { yearOf[it] }
                     .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name.ifBlank { it.id } }
                     .thenBy { it.id }
             )
             LibrarySortOption.RELEASED_ASC -> watchedFiltered.sortedWith(
-                providerOrder ?: compareBy<LibraryEntry, String?>(nullsLast()) { it.extractYear() }
+                providerOrder ?: compareBy<LibraryEntry, String?>(nullsLast()) { yearOf[it] }
                     .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name.ifBlank { it.id } }
                     .thenBy { it.id }
             )
-            LibrarySortOption.TITLE_ASC -> watchedFiltered.sortedWith(
-                compareBy<LibraryEntry> { titleSortKey(it.name.ifBlank { it.id }) }
-                    .thenBy { it.id }
-            )
-            LibrarySortOption.TITLE_DESC -> watchedFiltered.sortedWith(
-                compareByDescending<LibraryEntry> { titleSortKey(it.name.ifBlank { it.id }) }
-                    .thenBy { it.id }
-            )
+            LibrarySortOption.TITLE_ASC -> sortedByTitle(watchedFiltered, descending = false)
+            LibrarySortOption.TITLE_DESC -> sortedByTitle(watchedFiltered, descending = true)
         }
 
         // Rebuild type tabs with counts
@@ -1048,13 +1114,13 @@ class LibraryViewModel @Inject constructor(
         val validGenre = selectedGenre?.takeIf { g -> genreOptions.any { it.key.equals(g, ignoreCase = true) } }
         val validYear = selectedYear?.takeIf { y -> yearOptions.any { it.key == y } }
 
-        return copy(
+        VisibleItemsResult(
             visibleItems = sorted.withCustomPosterUrls(
                 com.nuvio.tv.core.poster.patternForScreen(customPosterUrlPattern, com.nuvio.tv.core.poster.CustomPosterScreen.LIBRARY, customPosterEnabledScreens)
             ),
-            availableTypeTabs = typeTabsWithCounts,
-            availableGenres = genreOptions,
-            availableYears = yearOptions,
+            typeTabs = typeTabsWithCounts,
+            genres = genreOptions,
+            years = yearOptions,
             selectedGenre = validGenre,
             selectedYear = validYear
         )
@@ -1148,3 +1214,11 @@ private val LEADING_ARTICLE_REGEX = Regex("^(the|an|a)\\s+", RegexOption.IGNORE_
 
 private fun titleSortKey(title: String): String =
     title.trim().replace(LEADING_ARTICLE_REGEX, "").lowercase(Locale.ROOT)
+
+// Builds each title key once rather than on every comparison; ties stay ordered by id.
+private fun sortedByTitle(entries: List<LibraryEntry>, descending: Boolean): List<LibraryEntry> {
+    val keyed = entries.map { it to titleSortKey(it.name.ifBlank { it.id }) }
+    val byKey = if (descending) compareByDescending<Pair<LibraryEntry, String>> { it.second }
+        else compareBy { it.second }
+    return keyed.sortedWith(byKey.thenBy { it.first.id }).map { it.first }
+}

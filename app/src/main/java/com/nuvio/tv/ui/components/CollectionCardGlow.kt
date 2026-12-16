@@ -2,6 +2,7 @@ package com.nuvio.tv.ui.components
 
 import com.nuvio.tv.ui.theme.NuvioTheme
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.util.LruCache
 import androidx.compose.runtime.Composable
@@ -9,7 +10,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
@@ -21,23 +24,32 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Glow
 import coil3.imageLoader
 import coil3.request.ImageRequest
+import coil3.request.CachePolicy
 import coil3.request.allowHardware
 import coil3.request.SuccessResult
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.withContext
 import kotlin.math.max
 
 private val collectionGlowColorCache = LruCache<String, Color>(128)
 
+/**
+ * Only focused cards sample artwork, once the cover has loaded into the disk cache.
+ */
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 fun rememberArtworkBackedCardGlow(
     imageUrl: String?,
     fallbackSeed: String,
     enabled: Boolean,
-    fallbackColor: Color = NuvioTheme.colors.FocusBackground
+    fallbackColor: Color = NuvioTheme.colors.FocusBackground,
+    isFocused: () -> Boolean,
+    isArtworkReady: () -> Boolean
 ): CardGlow {
-    val focusedGlow = rememberArtworkBackedFocusGlow(imageUrl, fallbackSeed, enabled, fallbackColor)
+    val focusedGlow = rememberArtworkBackedFocusGlow(imageUrl, fallbackSeed, enabled, fallbackColor, isFocused, isArtworkReady)
     return remember(focusedGlow) { CardDefaults.glow(focusedGlow = focusedGlow) }
 }
 
@@ -47,74 +59,81 @@ fun rememberArtworkBackedFocusGlow(
     imageUrl: String?,
     fallbackSeed: String,
     enabled: Boolean,
-    fallbackColor: Color = NuvioTheme.colors.FocusBackground
+    fallbackColor: Color = NuvioTheme.colors.FocusBackground,
+    isFocused: () -> Boolean,
+    isArtworkReady: () -> Boolean
 ): Glow {
     if (!enabled) return Glow.None
 
     val context = LocalContext.current
-    val cachedColor = if (!imageUrl.isNullOrBlank()) collectionGlowColorCache.get(imageUrl) else null
-    var glowColor by remember(imageUrl, fallbackSeed, fallbackColor) {
-        mutableStateOf(cachedColor ?: deriveFallbackGlowColor(fallbackSeed, fallbackColor))
-    }
+    var glowColor by remember(imageUrl, fallbackSeed, fallbackColor) { mutableStateOf<Color?>(null) }
+    val latestIsFocused by rememberUpdatedState(isFocused)
+    val latestIsArtworkReady by rememberUpdatedState(isArtworkReady)
 
-    LaunchedEffect(context, imageUrl, fallbackSeed, fallbackColor, enabled) {
-        if (!enabled) {
-            glowColor = deriveFallbackGlowColor(fallbackSeed, fallbackColor)
-            return@LaunchedEffect
-        }
-
-        val fallback = deriveFallbackGlowColor(fallbackSeed, fallbackColor)
-        if (imageUrl.isNullOrBlank()) {
-            glowColor = fallback
-            return@LaunchedEffect
-        }
-
-        val hit = collectionGlowColorCache.get(imageUrl)
-        if (hit != null) {
-            glowColor = hit
-            return@LaunchedEffect
-        }
-
-        glowColor = withContext(Dispatchers.IO) {
-            val request = ImageRequest.Builder(context)
-                .data(imageUrl)
-                .allowHardware(false)
-                .size(coil3.size.Size(96, 96))
-                .build()
-            val result = context.imageLoader.execute(request)
-            val image = (result as? SuccessResult)?.image ?: return@withContext fallback
-            val bitmap = (image as? coil3.BitmapImage)?.bitmap ?: return@withContext fallback
-            val sampled = sampledGlowColor(bitmap)
-            if (sampled != null) {
-                collectionGlowColorCache.put(imageUrl, sampled)
-                sampled
-            } else {
-                fallback
-            }
+    LaunchedEffect(context, imageUrl, fallbackSeed, fallbackColor) {
+        snapshotFlow { latestIsFocused() }.first { it }
+        val cached = imageUrl?.let(collectionGlowColorCache::get)
+        val fallback = cached ?: deriveFallbackGlowColor(fallbackSeed, fallbackColor)
+        glowColor = fallback
+        if (cached != null || imageUrl.isNullOrBlank()) return@LaunchedEffect
+        // Cold covers can finish loading after focus lands. Observe both events in either order.
+        glowColor = awaitArtworkGlowColor({ latestIsFocused() }, { latestIsArtworkReady() }) {
+            collectionGlowColorCache.get(imageUrl) ?: sampleArtworkGlowColor(context, imageUrl) ?: fallback
         }
     }
 
-    return remember(glowColor) {
+    val color = glowColor ?: return Glow.None
+    return remember(color) {
         Glow(
-            elevationColor = glowColor,
+            elevationColor = color,
             elevation = 28.dp
         )
     }
 }
 
-private fun sampledGlowColor(bitmap: Bitmap): Color? {
-    if (bitmap.width <= 0 || bitmap.height <= 0) return null
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+internal suspend fun awaitArtworkGlowColor(
+    isFocused: () -> Boolean,
+    isArtworkReady: () -> Boolean,
+    sample: suspend () -> Color
+): Color = snapshotFlow { isFocused() && isArtworkReady() }
+    .mapLatest { ready -> if (ready) sample() else null }
+    .filterNotNull()
+    .first()
 
-    val stepX = max(1, bitmap.width / 12)
-    val stepY = max(1, bitmap.height / 12)
+private suspend fun sampleArtworkGlowColor(context: Context, imageUrl: String): Color? =
+    withContext(Dispatchers.IO) {
+        // Software bitmap for pixel access. Read the artwork the card already cached on disk,
+        // never from the network, and keep this small copy out of the memory cache.
+        val request = ImageRequest.Builder(context)
+            .data(imageUrl)
+            .allowHardware(false)
+            .memoryCachePolicy(CachePolicy.READ_ONLY)
+            .networkCachePolicy(CachePolicy.DISABLED)
+            .size(coil3.size.Size(96, 96))
+            .build()
+        val image = (context.imageLoader.execute(request) as? SuccessResult)?.image
+        val bitmap = (image as? coil3.BitmapImage)?.bitmap ?: return@withContext null
+        sampledGlowColor(bitmap)?.also { collectionGlowColorCache.put(imageUrl, it) }
+    }
+
+private fun sampledGlowColor(bitmap: Bitmap): Color? {
+    val width = bitmap.width
+    val height = bitmap.height
+    if (width <= 0 || height <= 0) return null
+
+    val pixels = IntArray(width * height)
+    bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+    val stepX = max(1, width / 12)
+    val stepY = max(1, height / 12)
     var weightedRed = 0f
     var weightedGreen = 0f
     var weightedBlue = 0f
     var totalWeight = 0f
 
-    for (y in 0 until bitmap.height step stepY) {
-        for (x in 0 until bitmap.width step stepX) {
-            val pixel = bitmap.getPixel(x, y)
+    for (y in 0 until height step stepY) {
+        for (x in 0 until width step stepX) {
+            val pixel = pixels[y * width + x]
             val alpha = android.graphics.Color.alpha(pixel) / 255f
             if (alpha < 0.35f) continue
 

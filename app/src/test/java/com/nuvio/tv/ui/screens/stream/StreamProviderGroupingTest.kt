@@ -6,6 +6,21 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class StreamProviderGroupingTest {
+    private fun groupStreamsByProvider(streams: List<Stream>) = streamsByFilter(streams).getValue(null)
+
+    @Test fun `rapid selection and late sources keep the last addon and its pages`() {
+        val first = stream(null, "first", "A")
+        val second = (1..120).map { stream(null, "$it", "B") }
+        val state = StreamScreenUiState(streamsByFilter = streamsByFilter(listOf(first) + second))
+        val selected = state.selectAddon("A").selectAddon("B")
+        assertEquals(second.take(100), selected.filteredStreams)
+        val late = selected.copy(streamsByFilter = streamsByFilter(second + first))
+        assertEquals(second, late.expandStreams().filteredStreams)
+        assertEquals(listOf(first), late.selectAddon("A").expandStreams().filteredStreams)
+        assertEquals(emptyList<Stream>(), late.selectAddon("pending").filteredStreams)
+        assertEquals(second.take(100), late.selectAddon(null).filteredStreams)
+    }
+
     private fun stream(provider: String?, name: String, addon: String = "Repository") = Stream(
         name = name, title = null, description = null, url = name, ytId = null,
         infoHash = null, fileIdx = null, externalUrl = null, behaviorHints = null,

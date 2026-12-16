@@ -258,6 +258,22 @@ class ParallelRangeChunkLeaseTest {
     }
 
     @Test
+    fun `closing a second source preserves idle buffers for a reopened source`() {
+        serve()
+        val first = source()
+        first.open(spec(0))
+        first.close()
+        first.open(spec(0))
+        val other = source()
+        val allocation = memory.allocate(CHUNK.toInt())
+        releaseSessionBuffer(pooledBuffer(allocation), 4)
+        other.close()
+        assertTrue(memory.live.contains(allocation))
+        first.close()
+        assertAllMemoryReturned()
+    }
+
+    @Test
     fun `pooled memory is not reachable through the chunk that gave it back`() {
         val buffer = pooledBuffer(memory.allocate(CHUNK.toInt()))
         releaseSessionBuffer(buffer, 4)

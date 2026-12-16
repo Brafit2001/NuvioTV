@@ -197,7 +197,7 @@ object DolbyVisionBaseLayerPolicy {
             hdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS) == true
         val displayHlg = hdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_HLG) == true
 
-        val decoderProfiles = queryDvDecoderProfileSupport()
+        val decoderProfiles = dvDecoderProfileSupport
 
         return resolveFromCapabilities(
             hdrCapsKnown = hdrCapsKnown,
@@ -221,6 +221,9 @@ object DolbyVisionBaseLayerPolicy {
         val dvheStn: Boolean,   // P5
         val dvheSt: Boolean     // P8
     )
+
+    /** The decoder list doesn't change while the process runs, so it is scanned once. */
+    private val dvDecoderProfileSupport: DvDecoderProfileSupport by lazy { queryDvDecoderProfileSupport() }
 
     /**
      * Enumerates the platform's decoders and reports which DV profiles they advertise.

@@ -79,24 +79,16 @@ fun CatalogSeeAllScreen(
     type: String,
     searchViewModel: SearchViewModel? = null,
     serverCatalog: ServerCatalogViewModel? = null,
-    viewModel: HomeViewModel = hiltViewModel(),
+    // Search mode reads rows and layout preferences from SearchViewModel; only the other modes
+    // need HomeViewModel.
+    viewModel: HomeViewModel? = if (searchViewModel == null) hiltViewModel() else null,
     posterOptionsViewModel: com.nuvio.tv.ui.components.posteroptions.PosterOptionsViewModel = hiltViewModel(),
     onNavigateToDetail: (String, String, String) -> Unit,
     onBackPress: () -> Unit
 ) {
     val posterOptionsController = searchViewModel?.posterOptions ?: posterOptionsViewModel.controller
-    val uiState by viewModel.uiState.collectAsState()
-    val fullCatalogRows by viewModel.fullCatalogRows.collectAsState()
-    val computedHeightDp = (uiState.posterCardWidthDp * 1.5f).roundToInt()
-    val posterCardStyle = PosterCardStyle(
-        width = uiState.posterCardWidthDp.dp,
-        height = computedHeightDp.dp,
-        cornerRadius = uiState.posterCardCornerRadiusDp.dp,
-        focusedBorderWidth = PosterCardDefaults.Style.focusedBorderWidth,
-        focusedScale = PosterCardDefaults.Style.focusedScale
-    )
-
-    BackHandler { onBackPress() }
+    val uiState = viewModel?.uiState?.collectAsState()?.value
+    val fullCatalogRows = viewModel?.fullCatalogRows?.collectAsState()?.value.orEmpty()
 
     val isSearchMode = searchViewModel != null
     val catalogKey = catalogRowLegacyKey(addonId, type, catalogId)
@@ -106,6 +98,22 @@ fun CatalogSeeAllScreen(
     val searchUiState = searchViewModel?.uiState?.collectAsState()
     val searchWatchedMovieIds = searchViewModel?.watchedMovieIds?.collectAsState()
     val searchWatchedSeriesIds = searchViewModel?.watchedSeriesIds?.collectAsState()
+    val posterCardWidthDp = searchUiState?.value?.posterCardWidthDp ?: uiState?.posterCardWidthDp ?: 126
+    val posterCardCornerRadiusDp = searchUiState?.value?.posterCardCornerRadiusDp ?: uiState?.posterCardCornerRadiusDp ?: 12
+    val posterLabelsEnabled = searchUiState?.value?.posterLabelsEnabled ?: uiState?.posterLabelsEnabled ?: true
+    val catalogAddonNameEnabled = searchUiState?.value?.catalogAddonNameEnabled ?: uiState?.catalogAddonNameEnabled ?: true
+    val posterCardStyle = remember(posterCardWidthDp, posterCardCornerRadiusDp) {
+        PosterCardStyle(
+            width = posterCardWidthDp.dp,
+            height = (posterCardWidthDp * 1.5f).roundToInt().dp,
+            cornerRadius = posterCardCornerRadiusDp.dp,
+            focusedBorderWidth = PosterCardDefaults.Style.focusedBorderWidth,
+            focusedScale = PosterCardDefaults.Style.focusedScale
+        )
+    }
+
+    BackHandler { onBackPress() }
+
     val searchCatalogRow = searchUiState?.value?.catalogRows?.find {
         it.legacyKey() == catalogKey
     }
@@ -122,7 +130,7 @@ fun CatalogSeeAllScreen(
 
     LaunchedEffect(catalogKey, isSearchMode, catalogRow != null) {
         if (!isSearchMode && serverCatalog == null && catalogRow == null) {
-            viewModel.requestLazyCatalogLoad(catalogKey)
+            viewModel?.requestLazyCatalogLoad(catalogKey)
         }
     }
 
@@ -161,7 +169,7 @@ fun CatalogSeeAllScreen(
                                 SearchEvent.LoadMoreCatalog(row.catalogId, row.addonId, row.apiType)
                             )
                         } else {
-                            viewModel.onEvent(
+                            viewModel?.onEvent(
                                 HomeEvent.OnLoadMoreCatalog(row.catalogId, row.addonId, row.apiType)
                             )
                         }
@@ -216,7 +224,7 @@ fun CatalogSeeAllScreen(
             )
         }
 
-        if (uiState.catalogAddonNameEnabled) {
+        if (catalogAddonNameEnabled) {
             catalogRow?.addonName?.let { addonName ->
                 Text(
                     modifier = Modifier.padding(horizontal = NuvioTheme.spacing.xxxl),
@@ -254,22 +262,23 @@ fun CatalogSeeAllScreen(
                 ) {
                     itemsIndexed(
                         items = catalogRow.items,
-                        key = { index, _ -> seeAllItemKeys.getOrElse(index) { "${catalogRow.stableKey()}_$index" } }
+                        key = { index, _ -> seeAllItemKeys.getOrElse(index) { "${catalogRow.stableKey()}_$index" } },
+                        contentType = { _, _ -> "catalog_poster" }
                     ) { index, item ->
                         val isWatched = if (isSearchMode) {
                             val isSeries = item.apiType.equals("series", ignoreCase = true) || item.apiType.equals("tv", ignoreCase = true)
                             if (isSeries) item.id in (searchWatchedSeriesIds?.value ?: emptySet())
                             else item.id in (searchWatchedMovieIds?.value ?: emptySet())
                         } else {
-                            uiState.movieWatchedStatus[
+                            uiState?.movieWatchedStatus?.get(
                                 com.nuvio.tv.ui.screens.home.homeItemStatusKey(item.id, item.apiType)
-                            ] == true
+                            ) == true
                         }
                         val itemFocusKey = catalogItemFocusKey(item)
                         GridContentCard(
                             item = item,
                             posterCardStyle = posterCardStyle,
-                            showLabel = uiState.posterLabelsEnabled,
+                            showLabel = posterLabelsEnabled,
                             isWatched = isWatched,
                             focusRequester = if (index == focusedItemIndex) restoreFocusRequester else null,
                             onFocused = {

@@ -1,11 +1,14 @@
 package com.nuvio.tv.ui.screens.player
 
 import android.content.Context
+import android.os.Build
 import android.util.AttributeSet
 import android.util.Log
 import android.view.SurfaceHolder
+import androidx.media3.common.util.UnstableApi
 import com.nuvio.tv.data.local.MpvHardwareDecodeMode
 import com.nuvio.tv.data.local.SubtitleStyleSettings
+import com.nuvio.tv.ui.screens.settings.MemoryBudget
 import `is`.xyz.mpv.BaseMPVView
 import `is`.xyz.mpv.MPV
 import `is`.xyz.mpv.Utils
@@ -38,9 +41,8 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
         applyAspectModeInternal(currentAspectMode, allowRetry = true)
     }
 
-    fun ensureInitialized() {
+    private fun ensureInitialized() {
         if (initialized) return
-        Utils.copyAssets(context)
         initialize(
             configDir = context.filesDir.path,
             cacheDir = context.cacheDir.path
@@ -743,6 +745,7 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
         cachedTrackList = null
     }
 
+    @androidx.annotation.OptIn(UnstableApi::class)
     override fun initOptions() {
         mpv.setOptionString("profile", "fast")
         mpv.setOptionString("msg-level", "ffmpeg=warn,vd=warn,ad=warn,vo=warn,ao=warn,demux=warn,lavf=warn,cplayer=warn,autoconvert=warn,hwupload=warn")
@@ -767,8 +770,10 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
         mpv.setOptionString("tls-verify", "yes")
         mpv.setOptionString("tls-ca-file", "${context.filesDir.path}/cacert.pem")
         mpv.setOptionString("input-default-bindings", "yes")
-        mpv.setOptionString("demuxer-max-bytes", "${64 * 1024 * 1024}")
-        mpv.setOptionString("demuxer-max-back-bytes", "${64 * 1024 * 1024}")
+        // Native demuxer cache; 1-2 GB devices can't spare 128 MiB beside the decoder and UI.
+        val lowRam = MemoryBudget.isLowRamTier
+        mpv.setOptionString("demuxer-max-bytes", "${(if (lowRam) 32 else 64) * 1024 * 1024}")
+        mpv.setOptionString("demuxer-max-back-bytes", "${(if (lowRam) 8 else 64) * 1024 * 1024}")
         mpv.setOptionString("keep-open", "yes")
         mpv.setOptionString("softvol", "yes")
         mpv.setOptionString("volume-max", MPV_MAX_VOLUME_PERCENT.toInt().toString())
@@ -812,7 +817,8 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
     private fun MpvHardwareDecodeMode.toMpvHwdecValue(): String {
         return when (this) {
             MpvHardwareDecodeMode.LEGACY_DIRECT_COPY -> "mediacodec,mediacodec-copy"
-            MpvHardwareDecodeMode.AUTO_SAFE -> "auto-safe"
+            // Goldfish MediaCodec can stall mpv on the first paused frame in the Android emulator.
+            MpvHardwareDecodeMode.AUTO_SAFE -> if (Build.HARDWARE == "ranchu") MPV_HWDEC_DISABLED else "auto-safe"
             MpvHardwareDecodeMode.HARDWARE_COPY -> "mediacodec-copy"
             MpvHardwareDecodeMode.HARDWARE_DIRECT -> "mediacodec"
             MpvHardwareDecodeMode.DISABLED -> "no"
@@ -873,6 +879,17 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
 
     companion object {
         private const val TAG = "NuvioMpvSurfaceView"
+
+        private var assetsReady = false
+
+        @Synchronized
+        internal fun prepareAssets(context: Context) {
+            if (assetsReady) return
+            Utils.copyAssets(context.applicationContext)
+            // Individual copy failures are logged by mpv. Retry on the next playback.
+            assetsReady = listOf("cacert.pem", "subfont.ttf").all { context.filesDir.resolve(it).length() > 0L }
+        }
+
         private const val MPV_SUBTITLE_REFERENCE_HEIGHT = 720f
         private const val MPV_SUBTITLE_DEFAULT_MARGIN_X = 25
         private const val MPV_SUBTITLE_INNER_PADDING_RATIO = 0.125f

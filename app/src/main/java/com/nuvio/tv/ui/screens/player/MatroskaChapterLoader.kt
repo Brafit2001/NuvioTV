@@ -7,11 +7,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
-import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
 /**
@@ -28,12 +26,9 @@ internal object MatroskaChapterLoader {
     private const val MAX_SEEK_HEAD_BYTES = 256 * 1024
     private const val MAX_CHAPTERS_BYTES = 1024 * 1024
 
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .build()
+    private val httpClient by lazy {
+        PlayerPlaybackNetworking.sideRequestHttpClient(connectTimeoutSeconds = 4, readTimeoutSeconds = 4)
+    }
 
     suspend fun load(url: String, headers: Map<String, String>): List<PlayerChapter> {
         if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {

@@ -42,6 +42,8 @@ data class MetaDetailsUiState(
     val isBackgroundTrailerPlaying: Boolean = false,
     val pauseBackgroundTrailerOnScroll: Boolean = true,
     val isTrailerLoading: Boolean = false,
+    /** Autoplay is off: the trailer is extracted when the button is pressed, so the meta decides if it shows. */
+    val trailerOnDemand: Boolean = false,
     val showTrailerControls: Boolean = false,
     val hideLogoDuringTrailer: Boolean = false,
     val isSharedTrailerOverlayVisible: Boolean = false,
@@ -136,3 +138,9 @@ sealed class MetaDetailsEvent {
     data object OnClearMessage : MetaDetailsEvent()
     data object OnLifecyclePause : MetaDetailsEvent()
 }
+
+internal fun shouldLookupTrailerOnOpen(
+    autoplayEnabled: Boolean,
+    buttonEnabled: Boolean,
+    knownYouTubeIds: List<String>
+): Boolean = autoplayEnabled || (buttonEnabled && knownYouTubeIds.none(String::isNotBlank))

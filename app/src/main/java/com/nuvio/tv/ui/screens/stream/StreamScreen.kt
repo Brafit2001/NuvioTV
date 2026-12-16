@@ -50,7 +50,6 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.draw.drawWithCache
@@ -138,6 +137,7 @@ fun StreamScreen(
         )
         return
     }
+    LaunchedEffect(Unit) { viewModel.onManualListOpened() }
     val watchProgress by viewModel.watchProgress.collectAsStateWithLifecycle()
     val resumeProgress = streamResumeProgress(watchProgress, startFromBeginning)
     val resumePositionMs = resumeProgress?.position?.takeIf { it > 0L }
@@ -292,7 +292,8 @@ fun StreamScreen(
         onBackPress()
     }
 
-    LaunchedEffect(uiState.autoPlayStream) {
+    LaunchedEffect(uiState.autoPlayStream, playerPreference != null) {
+        if (playerPreference == null) return@LaunchedEffect
         val stream = uiState.autoPlayStream ?: return@LaunchedEffect
         // User aborted the auto-next chain that navigated here — don't auto-launch; show the list.
         if (viewModel.isAutoNextContinuationAborted()) {
@@ -330,7 +331,8 @@ fun StreamScreen(
         }
     }
 
-    LaunchedEffect(uiState.autoPlayPlaybackInfo) {
+    LaunchedEffect(uiState.autoPlayPlaybackInfo, playerPreference != null) {
+        if (playerPreference == null) return@LaunchedEffect
         val playbackInfo = uiState.autoPlayPlaybackInfo ?: return@LaunchedEffect
         // User aborted the auto-next chain that navigated here — don't auto-launch; show the list.
         if (viewModel.isAutoNextContinuationAborted()) {
@@ -466,6 +468,7 @@ fun StreamScreen(
                     availableAddons = uiState.availableAddons,
                     sourceChips = uiState.sourceChips,
                     selectedAddonFilter = uiState.selectedAddonFilter,
+                    currentAddonFilter = { viewModel.uiState.value.selectedAddonFilter },
                     showFileSizeBadges = streamBadgeSettings.showFileSizeBadges,
                     showAddonLogo = streamBadgeSettings.showAddonLogo,
                     badgePlacement = streamBadgeSettings.badgePlacement,
@@ -589,10 +592,8 @@ internal fun StreamBackdrop(
         label = "backdrop_image_alpha"
     )
 
-    Box(modifier = modifier
-        .fillMaxSize()
-        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-    ) {
+    // No offscreen layer: the image and gradient only use source-over, so the result is identical.
+    Box(modifier = modifier.fillMaxSize()) {
         // Backdrop image
         if (backdropModel != null) {
             AsyncImage(
@@ -762,6 +763,7 @@ private fun RightStreamSection(
     availableAddons: List<String>,
     sourceChips: List<SourceChipItem>,
     selectedAddonFilter: String?,
+    currentAddonFilter: () -> String?,
     showFileSizeBadges: Boolean,
     showAddonLogo: Boolean,
     badgePlacement: StreamBadgePlacement,
@@ -972,6 +974,7 @@ private fun RightStreamSection(
                                 firstStreamFocusRequestId = firstStreamFocusRequestId,
                                 availableAddons = availableAddons,
                                 selectedAddonFilter = selectedAddonFilter,
+                                currentAddonFilter = currentAddonFilter,
                                 showFileSizeBadges = showFileSizeBadges,
                                 showAddonLogo = showAddonLogo,
                                 badgePlacement = badgePlacement,
@@ -1095,6 +1098,7 @@ private fun StreamsList(
     firstStreamFocusRequestId: Int = 0,
     availableAddons: List<String> = emptyList(),
     selectedAddonFilter: String? = null,
+    currentAddonFilter: () -> String?,
     showFileSizeBadges: Boolean = true,
     showAddonLogo: Boolean = true,
     badgePlacement: StreamBadgePlacement = StreamBadgePlacement.BOTTOM,
@@ -1232,7 +1236,7 @@ private fun StreamsList(
                 }
                 if (orderedAddonNames.isEmpty()) return@onKeyEvent false
                 val allOptions = listOf<String?>(null) + orderedAddonNames
-                val currentIdx = allOptions.indexOf(selectedAddonFilter)
+                val currentIdx = allOptions.indexOf(currentAddonFilter())
                 when (event.key) {
                     Key.DirectionLeft -> {
                         if (isRtl) {

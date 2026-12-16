@@ -1,5 +1,6 @@
 package com.nuvio.tv.ui.screens.player
 
+import `is`.xyz.mpv.MPV
 import `is`.xyz.mpv.MPVNode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -410,5 +411,22 @@ class MpvPlaybackErrorPolicyTest {
             if (step.action != MpvStartupWatchdogPolicy.Action.Continue) return step
         }
         return step
+    }
+
+    @Test
+    fun diagnosticLogLine_keepsHttpErrorsAndCausesAndDropsNoise() {
+        val warn = MPV.mpvLogLevel.MPV_LOG_LEVEL_WARN
+        assertEquals(
+            "[ffmpeg] HTTP error 403 Forbidden",
+            mpvDiagnosticLogLine("ffmpeg", warn, "https://cdn.example/v.mkv: HTTP error 403 Forbidden"),
+        )
+        assertEquals(
+            "[vd] Using hardware decoding (mediacodec).",
+            mpvDiagnosticLogLine("vd", MPV.mpvLogLevel.MPV_LOG_LEVEL_INFO, "Using hardware decoding (mediacodec)."),
+        )
+        assertEquals("Failed to open", mpvDiagnosticLogLine("", MPV.mpvLogLevel.MPV_LOG_LEVEL_ERROR, "Failed to open"))
+        assertNull(mpvDiagnosticLogLine("cplayer", warn, "Audio device underrun detected."))
+        assertNull(mpvDiagnosticLogLine("cplayer", MPV.mpvLogLevel.MPV_LOG_LEVEL_INFO, "Playing: movie.mkv"))
+        assertNull(mpvDiagnosticLogLine("ffmpeg", MPV.mpvLogLevel.MPV_LOG_LEVEL_DEBUG, "HTTP error 403 Forbidden"))
     }
 }

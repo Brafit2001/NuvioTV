@@ -1226,27 +1226,6 @@ private fun SearchInputField(
         if (showVoiceSearch) {
             val themeAccent = NuvioTheme.colors.Secondary
 
-            // Pulsating animation (constant rhythm while listening)
-            val pulseTransition = rememberInfiniteTransition(label = "voicePulse")
-            val pulseScale by pulseTransition.animateFloat(
-                initialValue = 1f,
-                targetValue = 1.35f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(800, easing = LinearEasing),
-                    repeatMode = RepeatMode.Restart
-                ),
-                label = "pulseScale"
-            )
-            val pulseAlpha by pulseTransition.animateFloat(
-                initialValue = 0.5f,
-                targetValue = 0f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(800, easing = LinearEasing),
-                    repeatMode = RepeatMode.Restart
-                ),
-                label = "pulseAlpha"
-            )
-
             // RMS-based ring — smoothly follows mic input level
             val animatedRms by animateFloatAsState(
                 targetValue = if (isVoiceListening) voiceRmsLevel else 0f,
@@ -1260,13 +1239,7 @@ private fun SearchInputField(
             ) {
                 // Layer 1: Pulsating ring (constant rhythm)
                 if (isVoiceListening) {
-                    Canvas(modifier = Modifier.matchParentSize()) {
-                        val radius = (size.minDimension / 2f) * pulseScale
-                        drawCircle(
-                            color = themeAccent.copy(alpha = pulseAlpha * 0.4f),
-                            radius = radius
-                        )
-                    }
+                    VoicePulseRing(themeAccent, Modifier.matchParentSize())
                 }
 
                 // Layer 2: RMS level ring (voice-reactive)
@@ -1427,5 +1400,35 @@ private fun SearchInputField(
                 )
             }
         }
+    }
+}
+
+// Owns the infinite transition so it only exists, and only ticks frames, while listening.
+@Composable
+private fun VoicePulseRing(color: Color, modifier: Modifier) {
+    val pulseTransition = rememberInfiniteTransition(label = "voicePulse")
+    val pulseScale by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.35f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(800, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "pulseScale"
+    )
+    val pulseAlpha by pulseTransition.animateFloat(
+        initialValue = 0.5f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(800, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "pulseAlpha"
+    )
+    Canvas(modifier = modifier) {
+        drawCircle(
+            color = color.copy(alpha = pulseAlpha * 0.4f),
+            radius = (size.minDimension / 2f) * pulseScale
+        )
     }
 }

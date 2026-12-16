@@ -7,8 +7,6 @@ import androidx.compose.runtime.State
 import androidx.compose.foundation.lazy.grid.items
 import com.nuvio.tv.LocalContentFocusRequester
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -49,7 +47,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.ExperimentalComposeUiApi
 import com.nuvio.tv.ui.util.asStable
 import com.nuvio.tv.ui.util.contentTextDirection
@@ -95,6 +92,7 @@ import com.nuvio.tv.ui.components.LoadingIndicator
 import com.nuvio.tv.ui.components.LocalStartupSplashEnabled
 import com.nuvio.tv.ui.components.PosterCardDefaults
 import com.nuvio.tv.ui.components.PosterCardStyle
+import com.nuvio.tv.ui.components.FocusGifOverlay
 import com.nuvio.tv.ui.components.collectionFolderCardImageUrl
 import com.nuvio.tv.ui.components.nuvioCardDepth
 import com.nuvio.tv.ui.components.rememberArtworkBackedCardGlow
@@ -1044,11 +1042,15 @@ private fun GridCollectionFolderCard(
     val cardDepthStyle = LocalCardDepthStyle.current
     val context = LocalContext.current
     val density = LocalDensity.current
-    var isFocused by remember { mutableStateOf(false) }
+    val isFocused = remember { mutableStateOf(false) }
+    val activeImageUrl = collectionFolderCardImageUrl(folder)
+    var coverLoaded by remember(activeImageUrl) { mutableStateOf(false) }
     val cardGlow = rememberArtworkBackedCardGlow(
-        imageUrl = folder.coverImageUrl,
+        imageUrl = activeImageUrl,
         fallbackSeed = "$collectionTitle:${folder.title}:${folder.coverEmoji.orEmpty()}",
-        enabled = focusGlowEnabled
+        enabled = focusGlowEnabled,
+        isFocused = { isFocused.value },
+        isArtworkReady = { coverLoaded }
     )
     val folderAspectRatio = when (folder.tileShape) {
         PosterShape.LANDSCAPE -> 16f / 9f
@@ -1068,7 +1070,7 @@ private fun GridCollectionFolderCard(
             .aspectRatio(folderAspectRatio)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged {
-                isFocused = it.isFocused
+                isFocused.value = it.isFocused
                 if (it.isFocused) onFocused()
             },
         shape = CardDefaults.shape(shape = cardShape),
@@ -1088,14 +1090,12 @@ private fun GridCollectionFolderCard(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .clip(cardShape)
                 .nuvioCardDepth(
                     shape = cardShape,
                     surface = CardDepthSurface.POSTERS,
                     style = cardDepthStyle
                 )
         ) {
-            val activeImageUrl = collectionFolderCardImageUrl(folder, isFocused)
             if (!activeImageUrl.isNullOrBlank()) {
                 val coverRequest = remember(context, activeImageUrl, requestWidthPx, requestHeightPx) {
                     ImageRequest.Builder(context)
@@ -1106,8 +1106,9 @@ private fun GridCollectionFolderCard(
                 }
                 AsyncImage(
                     model = coverRequest,
+                    onSuccess = { coverLoaded = true },
                     contentDescription = folder.title,
-                    modifier = Modifier.fillMaxSize().clip(cardShape),
+                    modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.FillBounds
                 )
             } else if (!folder.coverEmoji.isNullOrBlank()) {
@@ -1124,32 +1125,9 @@ private fun GridCollectionFolderCard(
                 }
             }
 
-            // GIF overlay: show on top of cover image or emoji, visible only once loaded
-            val focusGifUrl = if (isFocused && folder.focusGifEnabled) folder.focusGifUrl else null
-            if (!focusGifUrl.isNullOrBlank()) {
-                val gifRequest = remember(context, focusGifUrl, requestWidthPx, requestHeightPx) {
-                    ImageRequest.Builder(context)
-                        .data(focusGifUrl)
-                        .memoryCacheKey("${focusGifUrl}_${requestWidthPx}x${requestHeightPx}")
-                        .size(width = requestWidthPx, height = requestHeightPx)
-                        .build()
-                }
-                var gifLoaded by remember(focusGifUrl) { mutableStateOf(false) }
-                val gifAlphaState = animateFloatAsState(
-                    targetValue = if (gifLoaded) 1f else 0f,
-                    animationSpec = tween(durationMillis = 200),
-                    label = "gifFadeIn"
-                )
-                AsyncImage(
-                    model = gifRequest,
-                    contentDescription = null,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clip(cardShape)
-                        .graphicsLayer { alpha = gifAlphaState.value },
-                    contentScale = ContentScale.FillBounds,
-                    onSuccess = { gifLoaded = true }
-                )
+            val gifUrl = folder.focusGifUrl
+            if (folder.focusGifEnabled && !gifUrl.isNullOrBlank()) {
+                FocusGifOverlay(gifUrl, isFocused, requestWidthPx, requestHeightPx, ContentScale.FillBounds)
             }
 
             if (!folder.hideTitle) {

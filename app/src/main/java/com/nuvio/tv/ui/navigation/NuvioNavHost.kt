@@ -1,6 +1,5 @@
 package com.nuvio.tv.ui.navigation
 
-import com.nuvio.tv.ui.theme.NuvioMotion
 import com.nuvio.tv.ui.components.PlaybackAvailabilityProvider
 import com.nuvio.tv.ui.components.LocalPlaybackAvailability
 import com.nuvio.tv.ui.components.canStream
@@ -8,11 +7,8 @@ import android.widget.Toast
 import androidx.compose.ui.platform.LocalContext
 import com.nuvio.tv.R
 
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -87,14 +83,6 @@ private fun PlaybackNavHost(
 ) {
     val playbackAvailability = LocalPlaybackAvailability.current
     val context = LocalContext.current
-    fun isStreamToPlayer(from: String, to: String): Boolean {
-        return from.startsWith("stream/") && to.startsWith("player/")
-    }
-
-    fun isPlayerToStream(from: String, to: String): Boolean {
-        return from.startsWith("player/") && to.startsWith("stream/")
-    }
-
     fun openPartyMedia(media: PartyMedia) {
         if (navController.currentDestination?.route?.startsWith("player/") == true) navController.popBackStack()
         navController.navigate(
@@ -118,54 +106,12 @@ private fun PlaybackNavHost(
     NavHost(
         navController = navController,
         startDestination = startDestination,
-        enterTransition = {
-            val from = initialState.destination.route.orEmpty()
-            val to = targetState.destination.route.orEmpty()
-            val isAutoPlayNav = targetState.arguments
-                ?.getString("autoPlayNav")
-                ?.toBooleanStrictOrNull() == true
-            if (isStreamToPlayer(from, to) && isAutoPlayNav) {
-                EnterTransition.None
-            } else {
-                fadeIn(animationSpec = tween(NuvioMotion.tokens.durations.medium))
-            }
-        },
-        exitTransition = {
-            val from = initialState.destination.route.orEmpty()
-            val to = targetState.destination.route.orEmpty()
-            val isAutoPlayNav = targetState.arguments
-                ?.getString("autoPlayNav")
-                ?.toBooleanStrictOrNull() == true
-            if (isStreamToPlayer(from, to) && isAutoPlayNav) {
-                ExitTransition.None
-            } else {
-                fadeOut(animationSpec = tween(NuvioMotion.tokens.durations.medium))
-            }
-        },
-        popEnterTransition = {
-            val from = initialState.destination.route.orEmpty()
-            val to = targetState.destination.route.orEmpty()
-            val isAutoPlayNav = initialState.arguments
-                ?.getString("autoPlayNav")
-                ?.toBooleanStrictOrNull() == true
-            if (isPlayerToStream(from, to) && isAutoPlayNav) {
-                EnterTransition.None
-            } else {
-                fadeIn(animationSpec = tween(NuvioMotion.tokens.durations.medium))
-            }
-        },
-        popExitTransition = {
-            val from = initialState.destination.route.orEmpty()
-            val to = targetState.destination.route.orEmpty()
-            val isAutoPlayNav = initialState.arguments
-                ?.getString("autoPlayNav")
-                ?.toBooleanStrictOrNull() == true
-            if (isPlayerToStream(from, to) && isAutoPlayNav) {
-                ExitTransition.None
-            } else {
-                fadeOut(animationSpec = tween(NuvioMotion.tokens.durations.medium))
-            }
-        }
+        // Instant screen changes: a cross-fade keeps both full-screen trees composed and drawn
+        // while the destination does its first composition, which janks low-end TV hardware.
+        enterTransition = { EnterTransition.None },
+        exitTransition = { ExitTransition.None },
+        popEnterTransition = { EnterTransition.None },
+        popExitTransition = { ExitTransition.None }
     ) {
         composable(Screen.ExperienceModeSelection.route) {
             ExperienceModeSelectionScreen(
@@ -1498,7 +1444,7 @@ private fun PlaybackNavHost(
 
             // When coming from search, get the SearchViewModel from the Search back stack entry
             // so we share the same data (existing results + pagination)
-            val searchBackStackEntry = androidx.compose.runtime.remember(fromSearch) {
+            val searchBackStackEntry = androidx.compose.runtime.remember(backStackEntry, fromSearch) {
                 if (fromSearch) {
                     try { navController.getBackStackEntry(Screen.Search.route) } catch (_: Exception) { null }
                 } else null
@@ -1507,15 +1453,14 @@ private fun PlaybackNavHost(
                 if (searchBackStackEntry != null) {
                     androidx.hilt.navigation.compose.hiltViewModel<com.nuvio.tv.ui.screens.search.SearchViewModel>(searchBackStackEntry)
                 } else null
-            val homeBackStackEntry = androidx.compose.runtime.remember {
-                try { navController.getBackStackEntry(Screen.Home.route) } catch (_: Exception) { null }
-            }
-            val homeViewModel: com.nuvio.tv.ui.screens.home.HomeViewModel =
-                if (homeBackStackEntry != null) {
-                    androidx.hilt.navigation.compose.hiltViewModel(homeBackStackEntry)
-                } else {
-                    androidx.hilt.navigation.compose.hiltViewModel(backStackEntry)
+            // Search results carry their own rows and layout preferences, so search mode never
+            // resolves (or, without Home on the stack, creates) a HomeViewModel.
+            val homeViewModel: com.nuvio.tv.ui.screens.home.HomeViewModel? = if (searchViewModel == null) {
+                val homeBackStackEntry = androidx.compose.runtime.remember(backStackEntry) {
+                    try { navController.getBackStackEntry(Screen.Home.route) } catch (_: Exception) { null }
                 }
+                androidx.hilt.navigation.compose.hiltViewModel(homeBackStackEntry ?: backStackEntry)
+            } else null
 
             CatalogSeeAllScreen(
                 catalogId = catalogId,

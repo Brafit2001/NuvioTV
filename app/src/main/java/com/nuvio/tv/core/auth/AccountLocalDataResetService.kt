@@ -22,7 +22,8 @@ class AccountLocalDataResetService @Inject constructor(
     private val profileDataStoreFactory: ProfileDataStoreFactory,
     private val profileDataStore: ProfileDataStore,
     private val profileLockStateDataStore: ProfileLockStateDataStore,
-    private val credentialStores: Set<@JvmSuppressWildcards ProfileScopedCredentialStore>,
+    // Lazy: only sign-out needs the stores; don't build their graphs at startup.
+    private val credentialStores: dagger.Lazy<Set<@JvmSuppressWildcards ProfileScopedCredentialStore>>,
     private val androidTvChannelManager: AndroidTvChannelManager
 ) {
     suspend fun clearAfterSignOut() = withContext(Dispatchers.IO) {
@@ -34,7 +35,7 @@ class AccountLocalDataResetService @Inject constructor(
             .onFailure { Log.w(ACCOUNT_RESET_TAG, "Failed to clear profile metadata", it) }
         runCatching { profileLockStateDataStore.clearAll() }
             .onFailure { Log.w(ACCOUNT_RESET_TAG, "Failed to clear profile lock states", it) }
-        runCatching { credentialStores.forEach(ProfileScopedCredentialStore::clearAllProfiles) }
+        runCatching { credentialStores.get().forEach(ProfileScopedCredentialStore::clearAllProfiles) }
             .onFailure { Log.w(ACCOUNT_RESET_TAG, "Failed to clear profile credentials", it) }
         runCatching { clearAccountFiles() }
             .onFailure { Log.w(ACCOUNT_RESET_TAG, "Failed to clear account files", it) }

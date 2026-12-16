@@ -50,8 +50,6 @@ import androidx.compose.ui.unit.dp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.compose.ui.ExperimentalComposeUiApi
 import coil3.imageLoader
-import coil3.memory.MemoryCache
-import coil3.request.ImageRequest
 import com.nuvio.tv.domain.model.ContinueWatchingCardStyle
 import com.nuvio.tv.domain.model.FocusedPosterTrailerPlaybackTarget
 import com.nuvio.tv.domain.model.MetaPreview
@@ -171,14 +169,11 @@ internal fun ModernHomeRowsList(
         density,
         useLandscapePosters,
         alwaysShowLandscapeClearlogo,
-        effectiveExpandEnabled,
         portraitCatalogCardWidth,
         portraitCatalogCardHeight,
         landscapeCatalogCardWidth,
         landscapeCatalogCardHeight
     ) {
-        val prefetchAheadRows = 1
-        val prefetchItemsPerRow = 1
         snapshotFlow {
             verticalRowListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
         }
@@ -186,40 +181,15 @@ internal fun ModernHomeRowsList(
             .debounce(240L) // VERTICAL_PREFETCH_DEBOUNCE_MS
             .collect { lastVisibleRowIndex ->
                 withContext(Dispatchers.IO) {
-                    for (rowOffset in 1..prefetchAheadRows) {
-                        val row = latestCarouselRowsForImagePrefetch.value.list
-                            .getOrNull(lastVisibleRowIndex + rowOffset) ?: continue
-                        for (i in 0 until minOf(prefetchItemsPerRow, row.items.list.size)) {
-                            val item = row.items.list[i]
-                            if (item.payload is ModernPayload.ContinueWatching) continue
-                            val url = if (useLandscapePosters && alwaysShowLandscapeClearlogo && item.payload is ModernPayload.Catalog) {
-                                item.heroPreview.frozenBackdropUrl
-                                    ?: item.heroPreview.backdrop
-                                    ?: item.heroPreview.poster
-                            } else {
-                                item.imageUrl ?: item.heroPreview.poster ?: item.heroPreview.backdrop
-                            } ?: continue
-                            val metrics = item.catalogCardRequestMetrics(
-                                useLandscapePosters = useLandscapePosters,
-                                portraitCardWidth = portraitCatalogCardWidth,
-                                portraitCardHeight = portraitCatalogCardHeight,
-                                landscapeCardWidth = landscapeCatalogCardWidth,
-                                landscapeCardHeight = landscapeCatalogCardHeight,
-                                expandEnabled = effectiveExpandEnabled
-                            )
-                            val wPx = with(density) { metrics.width.roundToPx() }.coerceAtLeast(1)
-                            val hPx = with(density) { metrics.height.roundToPx() }.coerceAtLeast(1)
-                            val cacheKey = catalogPosterMemoryCacheKey(url, wPx, hPx)
-                            if (verticalPrefetchImageLoader.memoryCache?.get(MemoryCache.Key(cacheKey)) != null) continue
-                            verticalPrefetchImageLoader.enqueue(
-                                ImageRequest.Builder(context)
-                                    .data(url)
-                                    .memoryCacheKey(cacheKey)
-                                    .size(width = wPx, height = hPx)
-                                    .build()
-                            )
-                        }
-                    }
+                    val item = latestCarouselRowsForImagePrefetch.value.list
+                        .getOrNull(lastVisibleRowIndex + 1)?.items?.list?.firstOrNull() ?: return@withContext
+                    if (item.payload is ModernPayload.ContinueWatching) return@withContext
+                    val request = item.catalogPrefetchRequest(
+                        context, density, useLandscapePosters, alwaysShowLandscapeClearlogo,
+                        portraitCatalogCardWidth, portraitCatalogCardHeight,
+                        landscapeCatalogCardWidth, landscapeCatalogCardHeight
+                    ) ?: return@withContext
+                    verticalPrefetchImageLoader.enqueueIfNeeded(request)
                 }
             }
     }

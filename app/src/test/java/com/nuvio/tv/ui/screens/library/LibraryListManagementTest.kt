@@ -108,6 +108,7 @@ class LibraryListManagementTest {
         runCurrent()
         assertEquals(listOf("First", "Second"), f.viewModel.uiState.value.visibleItems.map { it.name })
         f.viewModel.onSelectListTab(second.key)
+        runCurrent()
         assertEquals(listOf("Second", "First"), f.viewModel.uiState.value.visibleItems.map { it.name })
         f.viewModel.onOpenManageLists()
         f.viewModel.onMoveSelectedListDown()

@@ -26,11 +26,14 @@ import com.nuvio.tv.ui.screens.player.autosync.applyAutoSyncSidecarTimeline
 import com.nuvio.tv.ui.screens.player.autosync.maxAlignmentShiftMs
 import com.nuvio.tv.ui.screens.player.autosync.replaceAutoSyncSidecarSubtitle
 import com.nuvio.tv.ui.screens.player.autosync.searchAfterSelectedFailed
+import com.nuvio.tv.ui.screens.settings.MemoryBudget
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.dropWhile
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 
@@ -62,16 +65,27 @@ internal fun PlayerRuntimeController.autoSyncExtractorsFactory(
 }
 
 /**
- * Starts the embedded subtitle index download while the stream opens, so a later AutoSync run
- * finds it cached or joins the in-flight load instead of starting when a subtitle is selected.
+ * Starts the embedded subtitle index download once [url] shows its first frame and an addon
+ * subtitle exists, so a later AutoSync run finds it cached or joins the in-flight load. Earlier,
+ * its range requests would compete with the start-up buffer; with no addon subtitle AutoSync
+ * never reads it. An AutoSync run that starts sooner loads the index itself.
  */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal fun PlayerRuntimeController.prefetchAutoSyncIndex(
     url: String,
     headers: Map<String, String>,
 ) {
+    autoSyncIndexPrefetchJob?.cancel()
+    if (MemoryBudget.isLowRamTier) return // Keep the full index budget for on-demand sync.
     AutoSyncPreferences.ensureLoaded(context)
     if (!AutoSyncPreferences.isEnabled(context)) return
-    EmbeddedSubtitleTimelineLoader.prefetch(scope, url, headers)
+    autoSyncIndexPrefetchJob = scope.launch {
+        // Skip a first frame still flagged from the previous stream, then wait for this one's.
+        firstFrameRendered.dropWhile { it }.first { it }
+        _uiState.first { it.addonSubtitles.isNotEmpty() }
+        if (currentStreamUrl != url) return@launch
+        EmbeddedSubtitleTimelineLoader.load(url, headers)
+    }
 }
 
 /** The user picked [subtitle]: check only that subtitle, never swap in another one. */

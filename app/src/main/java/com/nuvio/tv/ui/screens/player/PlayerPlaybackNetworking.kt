@@ -6,6 +6,7 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import com.nuvio.tv.core.network.IPv4FirstDns
 import com.nuvio.tv.core.network.PlaybackSocketFactory
+import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import java.net.HttpURLConnection
 import java.net.URL
@@ -101,6 +102,24 @@ internal object PlayerPlaybackNetworking {
             }
             .build()
     }
+
+    /**
+     * Client for small best-effort reads of the stream beside playback (AutoSync index, MKV
+     * chapters): it shares the playback connection pool, dispatcher and DNS, but is left out of
+     * the playback connection diagnostics.
+     */
+    fun sideRequestHttpClient(
+        connectTimeoutSeconds: Long,
+        readTimeoutSeconds: Long,
+        callTimeoutSeconds: Long = 0L,
+    ): OkHttpClient = playbackHttpClient.newBuilder()
+        // Auxiliary requests must never inherit the playback-only TLS fallback.
+        .apply { interceptors().clear() }
+        .eventListener(EventListener.NONE)
+        .connectTimeout(connectTimeoutSeconds, TimeUnit.SECONDS)
+        .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
+        .callTimeout(callTimeoutSeconds, TimeUnit.SECONDS)
+        .build()
 
     fun createHttpClient(
         defaultHeaders: Map<String, String> = emptyMap(),

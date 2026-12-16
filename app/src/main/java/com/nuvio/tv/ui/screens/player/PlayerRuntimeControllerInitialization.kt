@@ -297,6 +297,22 @@ internal fun PlayerRuntimeController.initializePlayer(
                 message = context.getString(R.string.player_loading_detecting_format)
             )
 
+            // System.loadLibrary and AUTO's decoder scan run off the main thread, beside the
+            // format detection and AFR preflight. ExoPlayer only; mpv never reads them.
+            val dovi = if (effectiveInternalPlayerEngine != InternalPlayerEngine.MVP_PLAYER) {
+                async(Dispatchers.Default) {
+                    val libraryLoaded = DoviBridge.isLibraryLoaded
+                    val autoResult = if (playerSettings.dv7HandlingMode == Dv7HandlingMode.AUTO) {
+                        DolbyVisionBaseLayerPolicy.resolve(context = context, bridgeReady = libraryLoaded)
+                    } else {
+                        null
+                    }
+                    libraryLoaded to autoResult
+                }
+            } else {
+                null
+            }
+
             resolveCurrentStreamMimeType(
                 url = url,
                 headers = headers
@@ -315,6 +331,7 @@ internal fun PlayerRuntimeController.initializePlayer(
             if (effectiveInternalPlayerEngine == InternalPlayerEngine.MVP_PLAYER) {
                 mpvInitializationInProgress = true
                 try {
+                    val assets = async(Dispatchers.IO) { NuvioMpvSurfaceView.prepareAssets(context) }
                     val awaitedAfr = withTimeoutOrNull(AFR_PREFLIGHT_TOTAL_TIMEOUT_MS) {
                         afrJob.await()
                     }
@@ -332,6 +349,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                         phase = "mpv_buffering",
                         message = context.getString(R.string.player_loading_buffering)
                     )
+                    assets.await()
                     if (!afrPreflightGate.isCurrent(afrPreflightToken)) return@launch
                     initializeMpvPlayer(url = url, headers = headers, allowEngineFailover = allowEngineFailover)
                     fetchAddonSubtitles()
@@ -351,14 +369,12 @@ internal fun PlayerRuntimeController.initializePlayer(
 
             // Resolve effective DV7 mode — AUTO consults the display-capability policy.
             // The persisted enum stays as-is; only the runtime behavior is derived per playback.
+            val (doviLibraryLoaded, resolvedDv7AutoResult) = checkNotNull(dovi).await()
             var effectiveDv7Mode: Dv7HandlingMode
             val dv7AutoResult: DolbyVisionBaseLayerPolicy.Result?
             when (playerSettings.dv7HandlingMode) {
                 Dv7HandlingMode.AUTO -> {
-                    val result = DolbyVisionBaseLayerPolicy.resolve(
-                        context = context,
-                        bridgeReady = DoviBridge.isLibraryLoaded
-                    )
+                    val result = checkNotNull(resolvedDv7AutoResult)
                     dv7AutoResult = result
                     effectiveDv7Mode = when (result.decision) {
                         DolbyVisionBaseLayerPolicy.Decision.NATIVE_DV7 -> Dv7HandlingMode.OFF
@@ -453,7 +469,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                         "dv5Compat=${playerSettings.dv5ToDv81Enabled} " +
                         "preserveMapping=${playerSettings.dv7ToDv81PreserveMappingEnabled} " +
                         "buildNative=${DoviBridge.isNativeEnabledInBuild} " +
-                        "libraryLoaded=${DoviBridge.isLibraryLoaded} " +
+                        "libraryLoaded=$doviLibraryLoaded " +
                         "extractorHookReady=${dv7ToDv81Probe.extractorHookReady} " +
                         "active=${isExperimentalDv7ToDv81ActiveForCurrentPlayback} " +
                         "reason=${dv7ToDv81Probe.reason} " +
@@ -476,7 +492,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                 displayHdr10Plus = dv7AutoResult?.displayHdr10Plus ?: false,
                 codecDv7Supported = dv7AutoResult?.codecSupportsDvheDtb ?: false,
                 dv81DecoderName = null,
-                bridgeReady = DoviBridge.isLibraryLoaded,
+                bridgeReady = doviLibraryLoaded,
                 bridgeVersion = dv7ToDv81Probe.bridgeVersion,
                 bridgeReason = dv7ToDv81Probe.reason,
                 dv7ModeRequested = playerSettings.dv7HandlingMode.name,

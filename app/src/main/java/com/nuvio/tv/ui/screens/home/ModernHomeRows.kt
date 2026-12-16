@@ -9,12 +9,10 @@ import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.gestures.animateScrollBy
@@ -71,16 +69,6 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.layout.IntrinsicMeasurable
-import androidx.compose.ui.layout.IntrinsicMeasureScope
-import androidx.compose.ui.layout.Measurable
-import androidx.compose.ui.layout.MeasureResult
-import androidx.compose.ui.layout.MeasureScope
-import androidx.compose.ui.node.LayoutModifierNode
-import androidx.compose.ui.node.ModifierNodeElement
-import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.constrain
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.platform.LocalContext
@@ -101,11 +89,9 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
 import coil3.imageLoader
-import coil3.memory.MemoryCache
 import coil3.request.ImageRequest
 import coil3.request.CachePolicy
 import coil3.request.crossfade
-import coil3.request.transformations
 import com.nuvio.tv.R
 import com.nuvio.tv.domain.model.FocusedPosterTrailerPlaybackTarget
 import com.nuvio.tv.domain.model.CardDepthSurface
@@ -114,8 +100,9 @@ import com.nuvio.tv.domain.model.ContinueWatchingCardStyle
 import com.nuvio.tv.domain.model.PLACEHOLDER_IMAGE_URL
 import com.nuvio.tv.domain.model.isPlaceholder
 import com.nuvio.tv.ui.components.ContinueWatchingCard
+import com.nuvio.tv.ui.components.FocusGifOverlay
 import com.nuvio.tv.ui.components.continueWatchingArtworkWidth
-import com.nuvio.tv.ui.components.continueWatchingImageCacheKey
+import com.nuvio.tv.ui.components.continueWatchingImageRequest
 import com.nuvio.tv.ui.components.continueWatchingImageModel
 import com.nuvio.tv.ui.components.continueWatchingShouldBlur
 import com.nuvio.tv.ui.components.continueWatchingUsesEpisodeThumbnails
@@ -128,6 +115,7 @@ import com.nuvio.tv.ui.components.nuvioCardDepth
 import com.nuvio.tv.ui.components.LightweightCard
 import com.nuvio.tv.ui.components.rememberArtworkBackedFocusGlow
 import com.nuvio.tv.ui.components.rememberPlaceholderShimmerOffsetState
+import com.nuvio.tv.ui.util.animatedWidth
 import com.nuvio.tv.LocalSidebarExpanded
 import kotlin.math.abs
 import kotlinx.coroutines.withContext
@@ -660,12 +648,13 @@ internal fun ModernRowSection(
         val rowItemCount = row.items.list.size
         LaunchedEffect(
             row.key,
+            density,
+            imageLoader,
             isActiveRow,
             isVerticalRowsScrollingState,
             rowItemCount,
             useLandscapePosters,
             alwaysShowLandscapeClearlogo,
-            effectiveExpandEnabled,
             portraitCatalogCardWidth,
             portraitCatalogCardHeight,
             landscapeCatalogCardWidth,
@@ -682,89 +671,22 @@ internal fun ModernRowSection(
                 ).roundToPx()
             }
             val cwHeightPx = with(density) { continueWatchingCardHeight.roundToPx() }
-            fun resolvePrefetchSpec(item: ModernCarouselItem): Triple<String, String, Pair<Int, Int>>? {
-                return when (val payload = item.payload) {
-                    is ModernPayload.Catalog -> {
-                        val url = if (useLandscapePosters && alwaysShowLandscapeClearlogo) {
-                            item.heroPreview.frozenBackdropUrl
-                                ?: item.heroPreview.backdrop
-                                ?: item.heroPreview.poster
-                        } else {
-                            item.imageUrl ?: item.heroPreview.poster ?: item.heroPreview.backdrop
-                        } ?: return null
-                        val metrics = item.catalogCardRequestMetrics(
-                            useLandscapePosters = useLandscapePosters,
-                            portraitCardWidth = portraitCatalogCardWidth,
-                            portraitCardHeight = portraitCatalogCardHeight,
-                            landscapeCardWidth = landscapeCatalogCardWidth,
-                            landscapeCardHeight = landscapeCatalogCardHeight,
-                            expandEnabled = effectiveExpandEnabled
-                        )
-                        val widthPx = with(density) { metrics.width.roundToPx() }.coerceAtLeast(1)
-                        val heightPx = with(density) { metrics.height.roundToPx() }.coerceAtLeast(1)
-                        Triple(
-                            url,
-                            catalogPosterMemoryCacheKey(url, widthPx, heightPx),
-                            widthPx to heightPx
-                        )
-                    }
-                    is ModernPayload.CollectionFolder -> {
-                        val url = item.imageUrl ?: return null
-                        val metrics = item.catalogCardRequestMetrics(
-                            useLandscapePosters = useLandscapePosters,
-                            portraitCardWidth = portraitCatalogCardWidth,
-                            portraitCardHeight = portraitCatalogCardHeight,
-                            landscapeCardWidth = landscapeCatalogCardWidth,
-                            landscapeCardHeight = landscapeCatalogCardHeight,
-                            expandEnabled = effectiveExpandEnabled
-                        )
-                        val widthPx = with(density) { metrics.width.roundToPx() }.coerceAtLeast(1)
-                        val heightPx = with(density) { metrics.height.roundToPx() }.coerceAtLeast(1)
-                        Triple(
-                            url,
-                            catalogPosterMemoryCacheKey(url, widthPx, heightPx),
-                            widthPx to heightPx
-                        )
-                    }
-                    is ModernPayload.ContinueWatching -> {
-                        // Use the same model and cache key the card computes so the prefetch warms the entry the card actually reads.
-                        val model = continueWatchingImageModel(
-                            payload.item, continueWatchingUsesEpisodeThumbnails(continueWatchingCardStyle, useEpisodeThumbnails),
-                            continueWatchingCardStyle != ContinueWatchingCardStyle.CARD
-                        ) ?: return null
-                        val blur = continueWatchingShouldBlur(
-                            payload.item, blurUnwatchedEpisodes, continueWatchingUsesEpisodeThumbnails(continueWatchingCardStyle, useEpisodeThumbnails),
-                            continueWatchingCardStyle != ContinueWatchingCardStyle.CARD
-                        )
-                        Triple(
-                            model,
-                            continueWatchingImageCacheKey(model, cwWidthPx, cwHeightPx, blur),
-                            cwWidthPx to cwHeightPx
-                        )
-                    }
-                }
-            }
-            fun enqueueIfNeeded(item: ModernCarouselItem) {
-                val (url, cacheKey, dims) = resolvePrefetchSpec(item) ?: return
-                val (widthPx, heightPx) = dims
-                if (widthPx <= 0 || heightPx <= 0) return
-                if (imageLoader.memoryCache?.get(MemoryCache.Key(cacheKey)) != null) return
+            val thumbnails = continueWatchingUsesEpisodeThumbnails(continueWatchingCardStyle, useEpisodeThumbnails)
+            val preferPoster = continueWatchingCardStyle != ContinueWatchingCardStyle.CARD
+            fun prefetch(item: ModernCarouselItem) {
                 val payload = item.payload
-                val blur = payload is ModernPayload.ContinueWatching &&
-                    continueWatchingShouldBlur(
-                        payload.item, blurUnwatchedEpisodes, continueWatchingUsesEpisodeThumbnails(continueWatchingCardStyle, useEpisodeThumbnails),
-                        continueWatchingCardStyle != ContinueWatchingCardStyle.CARD
-                    )
-                imageLoader.enqueue(
-                    ImageRequest.Builder(context)
-                        .data(url)
-                        .memoryCacheKey(cacheKey)
-                        .size(width = widthPx, height = heightPx)
-                        .apply {
-                            if (blur) transformations(com.nuvio.tv.ui.util.BlurTransformation())
-                        }
-                        .build()
-                )
+                val request = if (payload is ModernPayload.ContinueWatching) {
+                    val model = continueWatchingImageModel(payload.item, thumbnails, preferPoster) ?: return
+                    val blur = continueWatchingShouldBlur(payload.item, blurUnwatchedEpisodes, thumbnails, preferPoster, model)
+                    continueWatchingImageRequest(context, payload.item, model, cwWidthPx, cwHeightPx, blur)
+                } else {
+                    item.catalogPrefetchRequest(
+                        context, density, useLandscapePosters, alwaysShowLandscapeClearlogo,
+                        portraitCatalogCardWidth, portraitCatalogCardHeight,
+                        landscapeCatalogCardWidth, landscapeCatalogCardHeight
+                    ) ?: return
+                }
+                imageLoader.enqueueIfNeeded(request)
             }
 
             snapshotFlow { isActiveRow() && !isVerticalRowsScrollingState.value }
@@ -776,7 +698,7 @@ internal fun ModernRowSection(
                     withContext(Dispatchers.IO) {
                         for (i in 0 until minOf(POSTER_PREFETCH_DISTANCE, initialItems.size)) {
                             val item = initialItems.getOrNull(i) ?: continue
-                            enqueueIfNeeded(item)
+                            prefetch(item)
                         }
                     }
 
@@ -789,7 +711,7 @@ internal fun ModernRowSection(
                             withContext(Dispatchers.IO) {
                                 for (i in (lastVisibleIndex + 1)..(lastVisibleIndex + POSTER_PREFETCH_DISTANCE)) {
                                     val item = currentItems.getOrNull(i) ?: continue
-                                    enqueueIfNeeded(item)
+                                    prefetch(item)
                                 }
                             }
                         }
@@ -1082,16 +1004,13 @@ private fun ModernCarouselCard(
     val cardDepthStyle = LocalCardDepthStyle.current
     val context = LocalContext.current
     val density = LocalDensity.current
-    val expandedCardWidth = if (useLandscapeOverlayTreatment) {
-        cardWidth
-    } else {
-        cardHeight * (16f / 9f)
-    }
-    val targetCardWidth = if (focusedPosterBackdropExpandEnabled && isBackdropExpanded) {
-        expandedCardWidth
-    } else {
-        cardWidth
-    }
+    val targetCardWidth = catalogCardTargetWidth(
+        cardWidth = cardWidth,
+        cardHeight = cardHeight,
+        useLandscapeOverlayTreatment = useLandscapeOverlayTreatment,
+        expandEnabled = focusedPosterBackdropExpandEnabled,
+        isBackdropExpanded = isBackdropExpanded
+    )
     val animatedCardWidthState = if (focusedPosterBackdropExpandEnabled) {
         animateDpAsState(
             targetValue = targetCardWidth,
@@ -1134,14 +1053,16 @@ private fun ModernCarouselCard(
         frozenBackdropUrl.value = enrichedBackdropUrl
     }
     val effectiveBackdropUrl = frozenBackdropUrl.value?.takeIf { !it.isPlaceholder() }
-    var isFocused by remember { mutableStateOf(false) }
+    // Only the focus-GIF overlay and the glow sampler read this, outside this composable's body,
+    // so moving focus does not recompose the card.
+    val isFocusedState = remember { mutableStateOf(false) }
     val payload = item.payload as? ModernPayload.CollectionFolder
     val isCollectionFolder = item.payload is ModernPayload.CollectionFolder
     val effectiveIgnoreLandscapePoster = alwaysShowLandscapeClearlogo
     val useLandscapeAsExpanded = focusedPosterBackdropExpandEnabled && isBackdropExpanded &&
         !alwaysShowLandscapeClearlogo &&
         !item.metaPreview?.landscapePoster.isNullOrBlank()
-    val baseImageUrl = if (focusedPosterBackdropExpandEnabled && isBackdropExpanded) {
+    val imageUrl = if (focusedPosterBackdropExpandEnabled && isBackdropExpanded) {
         if (useLandscapeOverlayTreatment) {
             if (effectiveIgnoreLandscapePoster) {
                 effectiveBackdropUrl ?: item.heroPreview.backdrop ?: item.imageUrl ?: item.heroPreview.poster
@@ -1153,43 +1074,19 @@ private fun ModernCarouselCard(
         } else {
             item.heroPreview.backdrop ?: item.imageUrl ?: item.heroPreview.poster
         }
-    } else if (useLandscapeOverlayTreatment && !isCollectionFolder) {
-        if (effectiveIgnoreLandscapePoster) {
-            effectiveBackdropUrl ?: item.heroPreview.poster
-        } else {
-            item.metaPreview?.landscapePoster ?: effectiveBackdropUrl ?: item.heroPreview.poster
-        }
-    } else if (isCollectionFolder && !payload?.coverEmoji.isNullOrBlank()) {
-        // Emoji cover folders: never fall back to backdrop for the card poster
-        item.imageUrl
     } else {
-        item.imageUrl ?: item.heroPreview.poster ?: item.heroPreview.backdrop
-    }
-    val imageUrl = when {
-        payload == null -> baseImageUrl
-        !payload.focusGifEnabled -> baseImageUrl
-        else -> baseImageUrl
+        item.collapsedImageUrl(useLandscapeOverlayTreatment, effectiveIgnoreLandscapePoster, effectiveBackdropUrl)
     }
     // GIF overlay: shown on top of the base image only when focused and loaded
-    val focusGifUrl = when {
-        payload == null -> null
-        !payload.focusGifEnabled -> null
-        isFocused -> payload.focusGifUrl
-        else -> null
-    }
+    val focusGifUrl = payload?.takeIf { it.focusGifEnabled }?.focusGifUrl
     val imageContentScale = when (item.payload) {
         is ModernPayload.CollectionFolder -> ContentScale.FillBounds
         else -> ContentScale.Crop
     }
-    // Keep decode target stable across expand/collapse to avoid recreating image requests/painters
-    // purely due to animated width changes.
-    val maxRequestCardWidth = if (focusedPosterBackdropExpandEnabled) {
-        maxOf(cardWidth, expandedCardWidth)
-    } else {
-        cardWidth
-    }
-    val requestWidthPx = remember(maxRequestCardWidth, density) {
-        with(density) { maxRequestCardWidth.roundToPx() }.coerceAtLeast(1)
+    // Decode at the width of the image actually shown (poster or expanded backdrop). It follows
+    // the expanded flag, not the animated width, so the request is not rebuilt per frame.
+    val requestWidthPx = remember(targetCardWidth, density) {
+        with(density) { targetCardWidth.roundToPx() }.coerceAtLeast(1)
     }
     val requestHeightPx = remember(cardHeight, density) {
         with(density) { cardHeight.roundToPx() }.coerceAtLeast(1)
@@ -1197,38 +1094,18 @@ private fun ModernCarouselCard(
 
     val revalidationKey = com.nuvio.tv.core.image.rememberImageRevalidationKey(imageUrl)
     var customPosterLoadFailed by remember(imageUrl) { mutableStateOf(false) }
-    val imageModel = remember(context, imageUrl, requestWidthPx, requestHeightPx, revalidationKey) {
+    val fallbackUrl = item.posterFallbackUrl(useLandscapeOverlayTreatment, effectiveIgnoreLandscapePoster)
+    val imageModel = remember(context, imageUrl, requestWidthPx, requestHeightPx, fallbackUrl, revalidationKey) {
         imageUrl?.let {
-            val builder = ImageRequest.Builder(context)
-                .data(it)
-                .memoryCacheKey(catalogPosterMemoryCacheKey(it, requestWidthPx, requestHeightPx, revalidationKey))
-                .size(width = requestWidthPx, height = requestHeightPx)
-            if (revalidationKey > 0) {
-                builder.placeholderMemoryCacheKey(
-                    catalogPosterMemoryCacheKey(it, requestWidthPx, requestHeightPx, revalidationKey - 1)
-                )
-            }
-            val isLandscapeCustomPoster = useLandscapeOverlayTreatment && !effectiveIgnoreLandscapePoster && !item.metaPreview?.landscapePoster.isNullOrBlank()
-            val fallbackUrl = if (isLandscapeCustomPoster) {
-                // Landscape custom poster -> fall back to original backdrop
-                item.metaPreview?.background ?: item.heroPreview.backdrop ?: item.metaPreview?.rawPosterUrl
-            } else {
-                item.metaPreview?.rawPosterUrl
-            }
-            if (!fallbackUrl.isNullOrBlank() && fallbackUrl != it) {
-                builder.memoryCacheKeyExtras(
-                    mapOf(com.nuvio.tv.core.image.CustomPosterFallbackInterceptor.FALLBACK_URL_KEY to fallbackUrl)
-                )
-            }
-            builder.build()
+            catalogImageRequest(context, it, requestWidthPx, requestHeightPx, fallbackUrl, revalidationKey)
         }
     }
     val logoHeight = cardHeight * 0.34f
     val logoHeightPx = remember(logoHeight, density) {
         with(density) { logoHeight.roundToPx() }.coerceAtLeast(1)
     }
-    val maxLogoWidthPx = remember(maxRequestCardWidth, density) {
-        with(density) { (maxRequestCardWidth * 0.62f).roundToPx() }.coerceAtLeast(1)
+    val maxLogoWidthPx = remember(targetCardWidth, density) {
+        with(density) { (targetCardWidth * 0.62f).roundToPx() }.coerceAtLeast(1)
     }
 
     val logoModel = remember(context, effectiveLogoUrl, maxLogoWidthPx, logoHeightPx) {
@@ -1271,27 +1148,19 @@ private fun ModernCarouselCard(
     // sliding like a touch swipe and showing a border / glow jittering across every
     // card the drag passes over would break that illusion. The chrome reappears the
     // moment the user releases the key, when requestFocus lands focus on whichever
-    // card is visible at the leading edge.
-    // Only subscribe to fast-scroll state when focused so unfocused cards don't recompose
-    // when entering/exiting fast-scroll.
+    // card is visible at the leading edge. LightweightCard reads it only while focused.
     val isFastScrollingState = LocalFastScrollActive.current
-    val isFastScrolling = if (isFocused) isFastScrollingState.value else false
-    val transparentFocusBorder = remember(cardShape) {
-        Border(
-            border = BorderStroke(NuvioTheme.spacing.none, Color.Transparent),
-            shape = cardShape
-        )
-    }
-    val effectiveFocusedBorder = if (isFastScrolling) transparentFocusBorder else focusedBorder
+    val coverLoaded = if (isCollectionFolder) remember(imageUrl) { mutableStateOf(false) } else null
     val cardFocusGlow = when (payload) {
         is ModernPayload.CollectionFolder -> rememberArtworkBackedFocusGlow(
             imageUrl = imageUrl,
             fallbackSeed = "${item.title}:${payload.collectionTitle}",
-            enabled = payload.focusGlowEnabled
+            enabled = payload.focusGlowEnabled,
+            isFocused = { isFocusedState.value },
+            isArtworkReady = { coverLoaded?.value == true }
         )
         else -> Glow.None
     }
-    val effectiveFocusGlow = if (isFastScrolling) Glow.None else cardFocusGlow
     val titleStyle = remember(titleMedium) {
         titleMedium.copy(fontWeight = FontWeight.Medium)
     }
@@ -1315,7 +1184,7 @@ private fun ModernCarouselCard(
                 .height(cardHeight)
                 .focusRequester(focusRequester)
                 .onFocusChanged {
-                    isFocused = it.isFocused
+                    isFocusedState.value = it.isFocused
                     onFocusStateChanged(it.isFocused)
                     if (it.isFocused) {
                         onFocused()
@@ -1354,13 +1223,13 @@ private fun ModernCarouselCard(
                 },
             shape = cardShape,
             containerColor = backgroundCardColor,
-            focusedBorder = effectiveFocusedBorder,
-            focusedGlow = effectiveFocusGlow
+            focusedBorder = focusedBorder,
+            focusedGlow = cardFocusGlow,
+            focusChromeHidden = isFastScrollingState
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .clip(cardShape)
                     .nuvioCardDepth(
                         shape = cardShape,
                         surface = CardDepthSurface.POSTERS,
@@ -1398,6 +1267,7 @@ private fun ModernCarouselCard(
                     } else if (hasImage) {
                         AsyncImage(
                             model = imageModel,
+                            onSuccess = { coverLoaded?.value = true },
                             contentDescription = item.title,
                             modifier = Modifier.fillMaxSize(),
                             placeholder = backgroundPainter,
@@ -1426,27 +1296,12 @@ private fun ModernCarouselCard(
 
                     // GIF overlay: renders on top of image or emoji, visible only once loaded
                     if (!focusGifUrl.isNullOrBlank()) {
-                        val gifModel = remember(context, focusGifUrl, requestWidthPx, requestHeightPx) {
-                            ImageRequest.Builder(context)
-                                .data(focusGifUrl)
-                                .memoryCacheKey("${focusGifUrl}_${requestWidthPx}x${requestHeightPx}")
-                                .size(width = requestWidthPx, height = requestHeightPx)
-                                .build()
-                        }
-                        var gifLoaded by remember(focusGifUrl) { mutableStateOf(false) }
-                        val gifAlphaState = animateFloatAsState(
-                            targetValue = if (gifLoaded) 1f else 0f,
-                            animationSpec = tween(durationMillis = 200),
-                            label = "gifFadeIn"
-                        )
-                        AsyncImage(
-                            model = gifModel,
-                            contentDescription = null,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer { alpha = gifAlphaState.value },
-                            contentScale = imageContentScale,
-                            onSuccess = { gifLoaded = true }
+                        FocusGifOverlay(
+                            gifUrl = focusGifUrl,
+                            isFocused = isFocusedState,
+                            requestWidthPx = requestWidthPx,
+                            requestHeightPx = requestHeightPx,
+                            contentScale = imageContentScale
                         )
                     }
 
@@ -1562,39 +1417,4 @@ private fun isSelectKey(keyCode: Int): Boolean {
     return keyCode == AndroidKeyEvent.KEYCODE_DPAD_CENTER ||
         keyCode == AndroidKeyEvent.KEYCODE_ENTER ||
         keyCode == AndroidKeyEvent.KEYCODE_NUMPAD_ENTER
-}
-
-/**
- * Modifier.width(width.value) that reads the width while measuring. The expand-on-focus width
- * animation then re-lays out the card on each frame instead of recomposing all of it.
- */
-private fun Modifier.animatedWidth(width: State<Dp>): Modifier = this then AnimatedWidthElement(width)
-
-private data class AnimatedWidthElement(val width: State<Dp>) : ModifierNodeElement<AnimatedWidthNode>() {
-    override fun create() = AnimatedWidthNode(width)
-
-    override fun update(node: AnimatedWidthNode) {
-        node.width = width
-    }
-}
-
-// Measures exactly like the node behind Modifier.width: a fixed width, coerced into the incoming
-// constraints, with the incoming height constraints passed through.
-private class AnimatedWidthNode(var width: State<Dp>) : LayoutModifierNode, Modifier.Node() {
-    private fun Density.widthPx() = width.value.roundToPx().coerceAtLeast(0)
-
-    override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
-        val placeable = measurable.measure(constraints.constrain(Constraints.fixedWidth(widthPx())))
-        return layout(placeable.width, placeable.height) { placeable.placeRelative(0, 0) }
-    }
-
-    override fun IntrinsicMeasureScope.minIntrinsicWidth(measurable: IntrinsicMeasurable, height: Int) = widthPx()
-
-    override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurable: IntrinsicMeasurable, height: Int) = widthPx()
-
-    override fun IntrinsicMeasureScope.minIntrinsicHeight(measurable: IntrinsicMeasurable, width: Int) =
-        measurable.minIntrinsicHeight(width)
-
-    override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurable: IntrinsicMeasurable, width: Int) =
-        measurable.maxIntrinsicHeight(width)
 }

@@ -3,6 +3,7 @@ package com.nuvio.tv.data.local
 import android.util.Log
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
@@ -18,11 +19,14 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.math.roundToInt
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -760,6 +764,8 @@ class PlayerSettingsDataStore @Inject constructor(
     private val migrationAllowLargeTargetBufferOffDoneKey = booleanPreferencesKey("migration_allow_large_target_buffer_off_done")
     private val migrationBufferBudgetManagedExoDoneKey = booleanPreferencesKey("migration_buffer_budget_managed_exo_done")
     private val migrationVodCacheBackBufferZeroedDoneKey = booleanPreferencesKey("migration_vod_cache_back_buffer_zeroed_done")
+    private val migrationMutex = Mutex()
+
     init {
         ioScope.launch {
             profileManager.activeProfileId.collect { pid ->
@@ -768,8 +774,9 @@ class PlayerSettingsDataStore @Inject constructor(
         }
     }
 
-    private suspend fun migrateProfile(profileId: Int) {
-        factory.get(profileId, FEATURE).edit { prefs ->
+    private suspend fun migrateProfile(profileId: Int) = migrationMutex.withLock {
+        val store = store(profileId)
+        fun migrate(prefs: MutablePreferences) {
                 val loadControlMigrated = prefs[migrationLoadControlDefaultsAlignedDoneKey] ?: false
                 if (!loadControlMigrated) {
                     val currentMin = prefs[minBufferMsKey]
@@ -983,14 +990,22 @@ class PlayerSettingsDataStore @Inject constructor(
                 }
             }
         }
+
+        // Even a no-op edit schedules a shadow copy. Reapply to the latest values inside edit.
+        val current = store.data.first()
+        if (current.toMutablePreferences().also(::migrate) != current) {
+            store.edit { migrate(it) }
+        }
     }
+
+    private val migratedPreferences = profileManager.activeProfileId.flatMapLatest { pid ->
+        factory.get(pid, FEATURE).data.onStart { migrateProfile(pid) }
+    }.flowOn(Dispatchers.IO)
 
     /**
      * Flow of current player settings
      */
-    val playerSettings: Flow<PlayerSettings> = profileManager.activeProfileId.flatMapLatest { pid ->
-        factory.get(pid, FEATURE).data.onStart { migrateProfile(pid) }
-    }.map { prefs ->
+    val playerSettings: Flow<PlayerSettings> = migratedPreferences.map { prefs ->
         try {
             PlayerSettings(
                 playerPreference = prefs[playerPreferenceKey]?.let {
@@ -1201,15 +1216,11 @@ class PlayerSettingsDataStore @Inject constructor(
         }
         }
 
-    val useLibass: Flow<Boolean> = profileManager.activeProfileId.flatMapLatest { pid ->
-        factory.get(pid, FEATURE).data.onStart { migrateProfile(pid) }
-    }.map { prefs ->
+    val useLibass: Flow<Boolean> = migratedPreferences.map { prefs ->
         prefs[useLibassKey] ?: true
     }.distinctUntilChanged()
 
-    val libassRenderType: Flow<LibassRenderType> = profileManager.activeProfileId.flatMapLatest { pid ->
-        factory.get(pid, FEATURE).data.onStart { migrateProfile(pid) }
-    }.map { prefs ->
+    val libassRenderType: Flow<LibassRenderType> = migratedPreferences.map { prefs ->
         prefs[libassRenderTypeKey]?.let {
             try { LibassRenderType.valueOf(it) } catch (e: Exception) { LibassRenderType.OVERLAY_OPEN_GL }
         } ?: LibassRenderType.OVERLAY_OPEN_GL

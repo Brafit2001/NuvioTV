@@ -99,12 +99,13 @@ fun TrailerPlayer(
     // Use the shared pool instance instead of creating a new ExoPlayer per focus.
     // The pool keeps one ExoPlayer alive across poster focus changes, eliminating
     // the expensive create/teardown cycle that was the app-launch bottleneck.
-    val trailerPlayer = remember(trailerUrl, resolvedPool) {
-        if (trailerUrl != null) {
-            resolvedPool?.acquire()
-        } else {
-            null
-        }
+    // Acquire only once the trailer actually plays (a URL alone may never be played), then keep
+    // it for this URL so pausing and resuming reuse the same player.
+    val acquiredPlayer = remember(trailerUrl, resolvedPool) { arrayOfNulls<ExoPlayer>(1) }
+    val trailerPlayer = if (trailerUrl != null && (isPlaying || acquiredPlayer[0] != null)) {
+        acquiredPlayer[0] ?: resolvedPool?.acquire().also { acquiredPlayer[0] = it }
+    } else {
+        null
     }
 
     // Configure player settings when acquired

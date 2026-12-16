@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -63,6 +64,9 @@ import kotlinx.coroutines.launch
  * so every focus change recomposes the old and the new card on each frame of that animation.
  * Here the same spring is only read while placing the card, so a focus change recomposes this
  * composable once.
+ *
+ * While [focusChromeHidden] is true the focused card shows neither border nor glow. It is read
+ * only while focused, so unfocused cards don't recompose when it changes.
  */
 @Composable
 fun LightweightCard(
@@ -72,6 +76,7 @@ fun LightweightCard(
     modifier: Modifier = Modifier,
     focusedBorder: Border = Border.None,
     focusedGlow: Glow = Glow.None,
+    focusChromeHidden: State<Boolean>? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
@@ -81,8 +86,9 @@ fun LightweightCard(
         targetValue = if (focused) FOCUSED_Z_INDEX else NON_FOCUSED_Z_INDEX,
         label = "zIndex"
     )
-    val border = if (focused || pressed) focusedBorder else Border.None
-    val glow = if (focused && !pressed) focusedGlow else Glow.None
+    val chromeHidden = focused && focusChromeHidden?.value == true
+    val border = if ((focused || pressed) && !chromeHidden) focusedBorder else Border.None
+    val glow = if (focused && !pressed && !chromeHidden) focusedGlow else Glow.None
     val glowColor = if (glow.elevationColor == MaterialTheme.colorScheme.surface) {
         MaterialTheme.colorScheme.surfaceColorAtElevation(glow.elevation)
     } else {
@@ -224,6 +230,11 @@ private class CardGlowNode(
     }
 
     override fun ContentDrawScope.draw() {
+        // Without a glow (unfocused cards) the shadow pass would draw nothing visible.
+        if (glowBlurRadiusPx <= 0f || color.alpha <= 0f) {
+            drawContent()
+            return
+        }
         drawIntoCanvas { canvas ->
             when (val outline = outlineCache.get(shape, size, layoutDirection, this)) {
                 is Outline.Rectangle -> canvas.drawRect(outline.rect, paint)

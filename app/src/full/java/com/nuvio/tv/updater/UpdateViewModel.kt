@@ -56,6 +56,7 @@ class UpdateViewModel @Inject constructor(
     private val downloadStore: UpdateDownloadStore
 ) : ViewModel() {
 
+    private val automaticUpdatesAllowed = BuildConfig.BUILD_TYPE == "release"
     private val _uiState = MutableStateFlow(UpdateUiState())
     val uiState: StateFlow<UpdateUiState> = _uiState.asStateFlow()
     private var updateCheckJob: Job? = null
@@ -77,7 +78,7 @@ class UpdateViewModel @Inject constructor(
             downloadStore.clearIfInstalled()
             consumeAutoInstalledUpdate()
             syncBackgroundJobs()
-            if (enabled && !BuildConfig.IS_DEBUG_BUILD) {
+            if (enabled && automaticUpdatesAllowed) {
                 delay(STARTUP_UPDATE_CHECK_DELAY_MS)
                 withContext(Dispatchers.Main) {
                     if (_uiState.value.updateBannerEnabled && updateCheckJob == null) {
@@ -116,7 +117,7 @@ class UpdateViewModel @Inject constructor(
                     val installedUpdate = _uiState.value.installedUpdate?.let { installed ->
                         if (installed.tag == update.tag) update else installed
                     }
-                    if (remoteNewer && downloadedFile == null && update.tag != dismissedTag && !BuildConfig.IS_DEBUG_BUILD) {
+                    if (remoteNewer && downloadedFile == null && update.tag != dismissedTag && automaticUpdatesAllowed) {
                         UpdateJobService.scheduleCheckNow(context)
                     }
                     val shouldShow = UpdateBannerPolicy.shouldShow(
@@ -220,7 +221,7 @@ class UpdateViewModel @Inject constructor(
         viewModelScope.launch {
             updatePreferences.setUpdateBannerEnabled(enabled)
             syncBackgroundJobs()
-            if (enabled && changed && !BuildConfig.IS_DEBUG_BUILD) {
+            if (enabled && changed && automaticUpdatesAllowed) {
                 checkForUpdates(force = false, showNoUpdateFeedback = false)
             }
         }
@@ -250,7 +251,7 @@ class UpdateViewModel @Inject constructor(
         viewModelScope.launch {
             downloadStore.clear()
             updatePreferences.setUpdateChannel(channel)
-            if (!BuildConfig.IS_DEBUG_BUILD) {
+            if (automaticUpdatesAllowed) {
                 checkForUpdates(force = true, showNoUpdateFeedback = false)
             }
         }
@@ -364,7 +365,7 @@ class UpdateViewModel @Inject constructor(
         viewModelScope.launch {
             updatePreferences.setAutoInstallEnabled(enabled)
             syncBackgroundJobs()
-            if (enabled && downloadStore.pendingInstall() != null) {
+            if (automaticUpdatesAllowed && enabled && downloadStore.pendingInstall() != null) {
                 UpdateJobService.scheduleIdleInstall(context)
             }
         }
@@ -372,7 +373,7 @@ class UpdateViewModel @Inject constructor(
 
     // Background checks run while the banner or automatic installs are on; the idle install job only with the latter.
     private fun syncBackgroundJobs() {
-        if (BuildConfig.IS_DEBUG_BUILD) return
+        if (!automaticUpdatesAllowed) return
         val state = _uiState.value
         if (state.updateBannerEnabled || state.autoInstallEnabled) {
             UpdateJobService.schedulePeriodicCheck(context)

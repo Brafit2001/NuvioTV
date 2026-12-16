@@ -63,6 +63,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -121,6 +122,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.os.ConfigurationCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.metrics.performance.JankStats
 import androidx.metrics.performance.PerformanceMetricsState
@@ -210,6 +212,7 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import java.util.Locale
 import javax.inject.Inject
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -219,6 +222,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 val LocalSidebarExpanded = compositionLocalOf { false }
 val LocalContentFocusRequester = compositionLocalOf { FocusRequester.Default }
@@ -235,6 +239,13 @@ val LocalSplashBackground = compositionLocalOf { SplashBackground() }
 private const val SIDEBAR_AUTO_COLLAPSE_DELAY_MS = 3_000L
 
 private const val MAX_SUPPORTED_FONT_SCALE = 1.15f
+
+// Upper bound on how long cold-start background work waits for Home to report itself drawn
+// (e.g. when startup stops at profile selection or onboarding, Home never reports).
+private const val STARTUP_DEFERRED_WORK_MAX_WAIT_MS = 10_000L
+
+/** Builds a deferred singleton (and its graph) off the main thread. */
+private suspend fun <T> dagger.Lazy<T>.getOffMain(): T = withContext(Dispatchers.IO) { get() }
 
 data class DrawerItem(
     val route: String,
@@ -285,17 +296,19 @@ open class MainActivity : ComponentActivity() {
     @Inject
     lateinit var addonRepository: AddonRepository
 
+    // dagger.Lazy fields below are not needed for the first frame: they are resolved off the main
+    // thread or after startup so their graphs (sync, plugins, realtime...) don't block launch.
     @Inject
-    lateinit var trackingProgressRefreshCoordinator: TrackingProgressRefreshCoordinator
+    lateinit var trackingProgressRefreshCoordinator: dagger.Lazy<TrackingProgressRefreshCoordinator>
 
     @Inject
-    lateinit var startupSyncService: StartupSyncService
+    lateinit var startupSyncService: dagger.Lazy<StartupSyncService>
 
     @Inject
-    lateinit var androidTvChannelSyncService: com.nuvio.tv.core.sync.androidtv.AndroidTvChannelSyncService
+    lateinit var androidTvChannelSyncService: dagger.Lazy<com.nuvio.tv.core.sync.androidtv.AndroidTvChannelSyncService>
 
     @Inject
-    lateinit var profileSyncService: ProfileSyncService
+    lateinit var profileSyncService: dagger.Lazy<ProfileSyncService>
 
     @Inject
     lateinit var profileManager: ProfileManager
@@ -304,7 +317,7 @@ open class MainActivity : ComponentActivity() {
     lateinit var authManager: AuthManager
 
     @Inject
-    lateinit var deviceSessionRegistration: DeviceSessionRegistration
+    lateinit var deviceSessionRegistration: dagger.Lazy<DeviceSessionRegistration>
 
     @Inject
     lateinit var authSessionNoticeDataStore: AuthSessionNoticeDataStore
@@ -313,7 +326,7 @@ open class MainActivity : ComponentActivity() {
     lateinit var appOnboardingDataStore: AppOnboardingDataStore
 
     @Inject
-    lateinit var avatarRepository: AvatarRepository
+    lateinit var avatarRepository: dagger.Lazy<AvatarRepository>
 
     @Inject
     lateinit var profileBackgroundRepository: com.nuvio.tv.data.remote.supabase.ProfileBackgroundRepository
@@ -325,10 +338,10 @@ open class MainActivity : ComponentActivity() {
     lateinit var externalPlaybackTracker: com.nuvio.tv.core.player.ExternalPlaybackTracker
 
     @Inject
-    lateinit var deepLinkHandler: DeepLinkHandler
+    lateinit var deepLinkHandler: dagger.Lazy<DeepLinkHandler>
 
     @Inject
-    lateinit var partyRepository: PartyRepository
+    lateinit var partyRepository: dagger.Lazy<PartyRepository>
 
     private val pendingDeepLinkUrl = MutableStateFlow<String?>(null)
     private val pendingLaunchIntent = MutableStateFlow<Intent?>(null)
@@ -345,6 +358,13 @@ open class MainActivity : ComponentActivity() {
 
     /** True until the first onResume after onCreate completes. */
     private var isFirstResumeAfterCreate = false
+
+    /** Completes once Home reports itself fully drawn (ReportDrawnWhen), i.e. cold-start loading ended. */
+    private val startupDrawn = CompletableDeferred<Unit>()
+
+    private suspend fun awaitStartupDrawn() {
+        withTimeoutOrNull(STARTUP_DEFERRED_WORK_MAX_WAIT_MS) { startupDrawn.await() }
+    }
 
     @OptIn(ExperimentalTvMaterial3Api::class, ExperimentalFoundationApi::class)
     override fun attachBaseContext(newBase: Context) {
@@ -369,6 +389,7 @@ open class MainActivity : ComponentActivity() {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         isFirstResumeAfterCreate = true
+        fullyDrawnReporter.addOnReportDrawnListener { startupDrawn.complete(Unit) }
         window?.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
 
         // Wire the Activity-level launcher to the tracker
@@ -376,9 +397,12 @@ open class MainActivity : ComponentActivity() {
 
         PluginRuntimeHooks.onActivityCreate(this)
 
-        window?.decorView?.post {
-            val snapshot = com.nuvio.tv.core.player.DisplayCapabilities.detect(this)
-            com.nuvio.tv.core.player.DisplayCapabilities.logSummary(snapshot)
+        // Diagnostic only (the result is just logged); the playback settings screen detects its own.
+        if (BuildConfig.IS_DEBUG_BUILD) {
+            window?.decorView?.post {
+                val snapshot = com.nuvio.tv.core.player.DisplayCapabilities.detect(this)
+                com.nuvio.tv.core.player.DisplayCapabilities.logSummary(snapshot)
+            }
         }
 
         // Extract extras set by the Continue Watching launcher channel preview programs.
@@ -432,7 +456,12 @@ open class MainActivity : ComponentActivity() {
                 }
             }
 
-            PartyEffects(partyRepository)
+            // Party toasts/availability can't matter before Home is up; keep Realtime off the startup path.
+            val startupPartyRepository by produceState<PartyRepository?>(null) {
+                awaitStartupDrawn()
+                value = partyRepository.getOffMain()
+            }
+            startupPartyRepository?.let { PartyEffects(it) }
 
             LaunchedEffect(hasSeenAuthQrOnFirstLaunch, authState) {
                 if (hasSeenAuthQrOnFirstLaunch == false && authState is AuthState.FullAccount) {
@@ -454,7 +483,7 @@ open class MainActivity : ComponentActivity() {
 
             LaunchedEffect(authState, profiles) {
                 if (authState is AuthState.FullAccount) {
-                    profileSyncService.pullProfileLockStates()
+                    profileSyncService.getOffMain().pullProfileLockStates()
                         .onSuccess { profilePinStates = it }
                         .onFailure { profilePinStates = emptyMap() }
                 } else {
@@ -477,7 +506,7 @@ open class MainActivity : ComponentActivity() {
             LaunchedEffect(shouldAutoSelectProfile) {
                 if (shouldAutoSelectProfile) {
                     if (authManager.authState.value is AuthState.FullAccount) {
-                        startupSyncService.requestSyncNow()
+                        startupSyncService.getOffMain().requestSyncNow()
                     }
                     // Preload profile background catalog so the splash can show it
                     activeProfile?.profileBackgroundId?.let {
@@ -487,20 +516,25 @@ open class MainActivity : ComponentActivity() {
             }
 
             var avatarCatalog by remember { mutableStateOf(emptyList<com.nuvio.tv.data.remote.supabase.AvatarCatalogItem>()) }
+            var readyAvatarRepository by remember { mutableStateOf<AvatarRepository?>(null) }
             val avatarMemberAccess by memberAccessRepository.access.collectAsState()
             val hasProfileAvatarAccess = avatarMemberAccess.entitlements
                 .includes(CosmeticEntitlement.PROFILE_AVATARS)
 
             LaunchedEffect(hasProfileAvatarAccess) {
+                // Catalog fetch/refresh waits for Home's first load on cold start; no-op afterwards.
+                awaitStartupDrawn()
+                val repository = avatarRepository.getOffMain()
+                readyAvatarRepository = repository
                 avatarCatalog = runCatching {
-                    avatarRepository.getAvatarCatalog(hasProfileAvatarAccess)
+                    repository.getAvatarCatalog(hasProfileAvatarAccess)
                 }
                     .getOrDefault(emptyList())
             }
 
-            val activeProfileAvatarImageUrl = remember(activeProfile, avatarCatalog) {
+            val activeProfileAvatarImageUrl = remember(activeProfile, avatarCatalog, readyAvatarRepository) {
                 activeProfile?.avatarUrl?.takeIf { it.isNotBlank() }
-                    ?: activeProfile?.avatarId?.let { avatarRepository.getAvatarImageUrl(it, avatarCatalog) }
+                    ?: activeProfile?.avatarId?.let { readyAvatarRepository?.getAvatarImageUrl(it, avatarCatalog) }
             }
 
             val mainUiPrefsFlow = remember(
@@ -788,7 +822,7 @@ open class MainActivity : ComponentActivity() {
                                         val maxAttempts = 3
                                         var synced = false
                                         for (attempt in 0 until maxAttempts) {
-                                            val result = profileSyncService.pullFromRemote()
+                                            val result = profileSyncService.get().pullFromRemote()
                                             if (result.isSuccess) {
                                                 synced = true
                                                 break
@@ -809,7 +843,7 @@ open class MainActivity : ComponentActivity() {
                                     onboardingProfileSyncInProgress = false
                                 }
                                 if (authManager.authState.value is AuthState.FullAccount) {
-                                    startupSyncService.requestSyncNow()
+                                    startupSyncService.get().requestSyncNow()
                                 }
                             }
                         )
@@ -842,7 +876,7 @@ open class MainActivity : ComponentActivity() {
                             onProfileSelected = {
                                 hasSelectedProfileThisSession = true
                                 if (authManager.authState.value is AuthState.FullAccount) {
-                                    startupSyncService.requestSyncNow()
+                                    startupSyncService.get().requestSyncNow()
                                 }
                             }
                         )
@@ -864,8 +898,8 @@ open class MainActivity : ComponentActivity() {
                         val url = pendingDeepLink ?: return@LaunchedEffect
                         val deepLink = DeepLinkParser.parse(url)
                         if (deepLink is AppDeepLink.AddonInstall && (needsEssentialAddonSetup || !layoutChosen)) {
-                            Toast.makeText(context, context.getString(R.string.addon_installing), Toast.LENGTH_SHORT).show()
-                            val installResult = deepLinkHandler.installAddon(deepLink.manifestUrl)
+                            Toast.makeText(context, R.string.addon_installing, Toast.LENGTH_SHORT).show()
+                            val installResult = deepLinkHandler.get().installAddon(deepLink.manifestUrl)
                             if (pendingDeepLinkUrl.value == url) {
                                 pendingDeepLinkUrl.value = null
                             }
@@ -1041,8 +1075,8 @@ open class MainActivity : ComponentActivity() {
                                 navController.navigate(Screen.AddonManager.route) {
                                     launchSingleTop = true
                                 }
-                                Toast.makeText(context, context.getString(R.string.addon_installing), Toast.LENGTH_SHORT).show()
-                                val installResult = deepLinkHandler.installAddon(deepLink.manifestUrl)
+                                Toast.makeText(context, R.string.addon_installing, Toast.LENGTH_SHORT).show()
+                                val installResult = deepLinkHandler.get().installAddon(deepLink.manifestUrl)
                                 if (pendingDeepLinkUrl.value == url) {
                                     pendingDeepLinkUrl.value = null
                                 }
@@ -1308,19 +1342,26 @@ open class MainActivity : ComponentActivity() {
         super.onResume()
         ambientIdleController.dismiss()
         if (BuildConfig.IS_DEBUG_BUILD && ::jankStats.isInitialized) jankStats.isTrackingEnabled = true
-        memberAccessRepository.refreshIfStale()
+        val isColdStartResume = isFirstResumeAfterCreate
+        isFirstResumeAfterCreate = false
         lifecycleScope.launch {
-            deviceSessionRegistration.requestForegroundRegistration()
-            startupSyncService.requestForegroundSync()
+            startupSyncService.getOffMain().requestForegroundSync()
         }
         lifecycleScope.launch {
-            val refreshIntent = if (isFirstResumeAfterCreate) {
-                isFirstResumeAfterCreate = false
+            // On cold start, let Home finish its first load before these refreshes compete with it.
+            // Later resumes run them right away, as before.
+            if (isColdStartResume) awaitStartupDrawn()
+            memberAccessRepository.refreshIfStale()
+            deviceSessionRegistration.getOffMain().requestForegroundRegistration()
+        }
+        lifecycleScope.launch {
+            val refreshIntent = if (isColdStartResume) {
+                awaitStartupDrawn()
                 TrackingRefreshIntent.INVALIDATED
             } else {
                 TrackingRefreshIntent.AUTOMATIC
             }
-            trackingProgressRefreshCoordinator.refreshConnected(refreshIntent)
+            trackingProgressRefreshCoordinator.getOffMain().refreshConnected(refreshIntent)
         }
     }
 
@@ -1384,6 +1425,8 @@ open class MainActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    private var foregroundSyncStarted = false
+
     override fun onStart() {
         // Returning from an external player: raise the auto-next loader before the player's
         // result is dispatched and before the window repaints, so the transition shows the
@@ -1391,17 +1434,26 @@ open class MainActivity : ComponentActivity() {
         // tracked; onActivityResult keeps it for a completion or dismisses it otherwise.
         externalPlaybackTracker.raiseAutoNextOverlayOnReturn()
         super.onStart()
-        startupSyncService.startPeriodicSurfacePulls()
-        androidTvChannelSyncService.onForegroundChanged(true)
+        lifecycleScope.launch {
+            val syncService = startupSyncService.getOffMain()
+            val channelSyncService = androidTvChannelSyncService.getOffMain()
+            // onStop may have run while the services were being built off the main thread.
+            if (foregroundSyncStarted || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@launch
+            foregroundSyncStarted = true
+            syncService.startPeriodicSurfacePulls()
+            channelSyncService.onForegroundChanged(true)
+        }
     }
 
     override fun onStop() {
         externalPlaybackTracker.onExternalPlayerCoveredApp()
         super.onStop()
-        startupSyncService.stopPeriodicSurfacePulls()
+        if (!foregroundSyncStarted) return
+        foregroundSyncStarted = false
+        startupSyncService.get().stopPeriodicSurfacePulls()
         // App going to background (e.g. user returning to the launcher): reconcile the
         // Continue Watching channel once so Projectivy repaints it with fresh progress.
-        androidTvChannelSyncService.onForegroundChanged(false)
+        androidTvChannelSyncService.get().onForegroundChanged(false)
     }
 
     override fun onDestroy() {

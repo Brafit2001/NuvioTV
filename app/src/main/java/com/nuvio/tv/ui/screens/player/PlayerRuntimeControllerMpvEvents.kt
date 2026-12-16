@@ -92,9 +92,11 @@ internal class MpvEventRelay(
 
     override fun logMessage(prefix: String, level: Int, text: String) {
         if (!active.get() || epoch != controller.mpvEventRelayEpoch) return
+        // Filtered on mpv's log thread: most lines are dropped and never reach the main thread.
+        val line = mpvDiagnosticLogLine(prefix, level, text) ?: return
         controller.scope.launch {
             if (!active.get() || epoch != controller.mpvEventRelayEpoch) return@launch
-            controller.onMpvLogLine(prefix, level, text)
+            controller.onMpvLogLine(line)
         }
     }
 
@@ -118,6 +120,7 @@ internal fun PlayerRuntimeController.registerMpvEventRelay(view: NuvioMpvSurface
     mpvActivePlaylistEntryId = null
     mpvLastErrorLogLine = null
     mpvLastFileError = null
+    mpvHdrVideoResolved = false
     resetMpvStartupWatchdog()
     // Changes that happened before the relay was attached are not replayed.
     markMpvTracksStale()
@@ -182,15 +185,22 @@ private fun PlayerRuntimeController.onMpvCoreShutdown() {
     )
 }
 
-internal fun PlayerRuntimeController.onMpvLogLine(prefix: String, level: Int, text: String) {
-    val isHttp = MPV_HTTP_ERROR_REGEX.containsMatchIn(text)
-    if (level > MPV.mpvLogLevel.MPV_LOG_LEVEL_INFO) return
+/** The diagnostics line kept for an mpv log message, or null when the message is dropped. */
+internal fun mpvDiagnosticLogLine(prefix: String, level: Int, text: String): String? {
+    if (level > MPV.mpvLogLevel.MPV_LOG_LEVEL_INFO) return null
     val isInfo = level > MPV.mpvLogLevel.MPV_LOG_LEVEL_WARN
-    if (isInfo && !mpvInfoLineIsUseful(text)) return
-    if (!isInfo && level > MPV.mpvLogLevel.MPV_LOG_LEVEL_ERROR && !isHttp && !mpvWarnLineIsUseful(prefix, text)) return
+    if (isInfo && !mpvInfoLineIsUseful(text)) return null
+    if (!isInfo && level > MPV.mpvLogLevel.MPV_LOG_LEVEL_ERROR &&
+        !MPV_HTTP_ERROR_REGEX.containsMatchIn(text) && !mpvWarnLineIsUseful(prefix, text)
+    ) {
+        return null
+    }
     val body = text.replace(MPV_URL_REGEX, "").trim().take(300)
-    if (body.isEmpty()) return
-    val line = if (prefix.isBlank()) body else "[${prefix.trim()}] $body"
+    if (body.isEmpty()) return null
+    return if (prefix.isBlank()) body else "[${prefix.trim()}] $body"
+}
+
+internal fun PlayerRuntimeController.onMpvLogLine(line: String) {
     mpvLastErrorLogLine = rememberMpvErrorLog(mpvLastErrorLogLine, line)
     playbackAnalyticsDiagnostics.recordRawEventLine("MPV_LOG: $line".take(300))
 }

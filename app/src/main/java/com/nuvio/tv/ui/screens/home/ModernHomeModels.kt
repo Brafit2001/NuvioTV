@@ -264,29 +264,22 @@ internal fun catalogPosterMemoryCacheKey(
     revalidationKey: Int = 0
 ): String = "${url}_${widthPx}x${heightPx}_v$revalidationKey"
 
-internal fun ModernCarouselItem.catalogCardRequestMetrics(
-    useLandscapePosters: Boolean,
-    portraitCardWidth: androidx.compose.ui.unit.Dp,
-    portraitCardHeight: androidx.compose.ui.unit.Dp,
-    landscapeCardWidth: androidx.compose.ui.unit.Dp,
-    landscapeCardHeight: androidx.compose.ui.unit.Dp,
-    expandEnabled: Boolean = false
-): ModernCatalogCardMetrics {
-    val base = catalogCardMetrics(
-        useLandscapePosters = useLandscapePosters,
-        portraitCardWidth = portraitCardWidth,
-        portraitCardHeight = portraitCardHeight,
-        landscapeCardWidth = landscapeCardWidth,
-        landscapeCardHeight = landscapeCardHeight
-    )
-    if (!expandEnabled) return base
-
-    val expandedWidth = if (useLandscapePosters && payload !is ModernPayload.CollectionFolder) {
-        base.width
-    } else {
-        base.height * (16f / 9f)
-    }
-    return base.copy(width = maxOf(base.width, expandedWidth))
+/**
+ * Width a catalog card is laid out at and decodes its image at. Only the expanded backdrop is
+ * shown at the 16:9 width; the collapsed poster (the image row prefetches warm) uses [cardWidth],
+ * so prefetches built from [catalogCardMetrics] hit the same memory-cache key as the card.
+ * Depends on the expanded flag rather than the animated width, so the image request stays the
+ * same while the width animates.
+ */
+internal fun catalogCardTargetWidth(
+    cardWidth: androidx.compose.ui.unit.Dp,
+    cardHeight: androidx.compose.ui.unit.Dp,
+    useLandscapeOverlayTreatment: Boolean,
+    expandEnabled: Boolean,
+    isBackdropExpanded: Boolean
+): androidx.compose.ui.unit.Dp = when {
+    !expandEnabled || !isBackdropExpanded || useLandscapeOverlayTreatment -> cardWidth
+    else -> cardHeight * (16f / 9f)
 }
 
 

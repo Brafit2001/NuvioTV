@@ -35,8 +35,8 @@ import com.nuvio.tv.R
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import coil3.disk.DiskCache
-import coil3.memory.MemoryCache
 import coil3.ImageLoader
+import coil3.SingletonImageLoader
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.allowHardware
@@ -54,29 +54,28 @@ import kotlin.math.round
  * the stream list. This avoids per-item allocations of builder objects and
  * intermediate strings that pressure the GC on low-memory TV devices.
  *
- * The cache is keyed by the Coil memory-cache key (url + dimensions) and is
- * bounded by the number of unique badge images (typically 10-30 in practice).
- * Entries are never evicted — they live for the process lifetime which is fine
- * because they hold no bitmaps, only request metadata.
+ * Keyed by the Coil memory-cache key (url + dimensions). Requests are built on the
+ * application context so the process-wide cache never retains an Activity, and the
+ * LRU bound keeps a session with many badge sets from growing it forever.
  */
-private val badgeImageRequestCache = HashMap<String, ImageRequest>(32)
+private val badgeImageRequestCache = android.util.LruCache<String, ImageRequest>(64)
 
 private var badgeImageLoader: ImageLoader? = null
 
+// Badges keep their own loader for its network/disk policy: the app loader revalidates
+// cached images (stale-while-revalidate), while badges must ignore the server TTL and stay
+// in their own disk cache. Bitmaps share the app memory cache, so there is one RAM budget.
 private fun getBadgeImageLoader(context: android.content.Context): ImageLoader {
     badgeImageLoader?.let { return it }
-    val loader = ImageLoader.Builder(context.applicationContext)
+    val appContext = context.applicationContext
+    val loader = ImageLoader.Builder(appContext)
         .components {
             add(imageNetworkFetcherFactory())
         }
-        .memoryCache {
-            MemoryCache.Builder()
-                .maxSizePercent(context.applicationContext, 0.05)
-                .build()
-        }
+        .memoryCache { SingletonImageLoader.get(appContext).memoryCache }
         .diskCache {
             DiskCache.Builder()
-                .directory(context.applicationContext.cacheDir.resolve("badge_cache").toOkioPath())
+                .directory(appContext.cacheDir.resolve("badge_cache").toOkioPath())
                 .maxSizeBytes(50L * 1024 * 1024)
                 .build()
         }
@@ -198,17 +197,16 @@ internal fun StreamImportedBadgeChip(badge: StreamBadge, crossfade: Boolean = fa
     // object reference — preventing redundant decode dispatches.
     val cacheKey = "${badge.imageURL}_${decodeWidth}x${decodeHeight}"
     val imageRequest = remember(cacheKey) {
-        badgeImageRequestCache.getOrPut(cacheKey) {
-            ImageRequest.Builder(context)
-                .data(badge.imageURL)
-                .size(width = decodeWidth, height = decodeHeight)
-                .memoryCacheKey(cacheKey)
-                .diskCacheKey(badge.imageURL)
-                .memoryCachePolicy(CachePolicy.ENABLED)
-                .diskCachePolicy(CachePolicy.ENABLED)
-                .crossfade(false)
-                .build()
-        }
+        badgeImageRequestCache.get(cacheKey) ?: ImageRequest.Builder(context.applicationContext)
+            .data(badge.imageURL)
+            .size(width = decodeWidth, height = decodeHeight)
+            .memoryCacheKey(cacheKey)
+            .diskCacheKey(badge.imageURL)
+            .memoryCachePolicy(CachePolicy.ENABLED)
+            .diskCachePolicy(CachePolicy.ENABLED)
+            .crossfade(false)
+            .build()
+            .also { badgeImageRequestCache.put(cacheKey, it) }
     }
     val chipModifier = Modifier
         .height(20.dp)
