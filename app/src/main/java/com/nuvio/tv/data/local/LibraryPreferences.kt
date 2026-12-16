@@ -47,6 +47,7 @@ class LibraryPreferences @Inject constructor(
     private val pendingUpsertKeysKey = stringSetPreferencesKey("library_pending_upserts")
     private val pendingDeleteKeysKey = stringSetPreferencesKey("library_pending_deletes")
     private val mutationRevisionKey = longPreferencesKey("library_mutation_revision")
+    private val watchedMoviesRemovedKey = booleanPreferencesKey("library_watched_movies_removed")
 
     private fun store(profileId: Int = profileManager.activeProfileId.value) =
         factory.get(profileId, FEATURE)
@@ -163,6 +164,13 @@ class LibraryPreferences @Inject constructor(
             )
             preferences.writeLibrarySyncState(updated)
         }
+    }
+
+    suspend fun hasRemovedWatchedMovies(profileId: Int): Boolean =
+        store(profileId).data.first()[watchedMoviesRemovedKey] == true
+
+    suspend fun markWatchedMoviesRemoved(profileId: Int) {
+        store(profileId).edit { preferences -> preferences[watchedMoviesRemovedKey] = true }
     }
 
     suspend fun getAllItems(

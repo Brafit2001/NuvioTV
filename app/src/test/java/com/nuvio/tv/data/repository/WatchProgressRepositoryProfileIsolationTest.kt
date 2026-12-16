@@ -30,7 +30,7 @@ class WatchProgressRepositoryProfileIsolationTest {
     @Test
     fun `explicit save writes and queues only its playback profile`() = runTest {
         val harness = harness(activeProfileId = 2)
-        val progress = progress("item", position = 2_000L, duration = 10_000L)
+        val progress = progress("item", position = 600_000L, duration = 6_000_000L)
 
         harness.repository.saveProgress(progress, profileId = 1, syncRemote = true)
 
@@ -43,6 +43,17 @@ class WatchProgressRepositoryProfileIsolationTest {
         coVerify(exactly = 0) {
             harness.progressPreferences.saveProgress(progress, profileId = 2)
         }
+    }
+
+    @Test
+    fun `brief playback under five minutes is not saved`() = runTest {
+        val harness = harness(activeProfileId = 1)
+        val progress = progress("item", position = 299_999L, duration = 6_000_000L)
+
+        harness.repository.saveProgress(progress, profileId = 1, syncRemote = true)
+
+        coVerify(exactly = 0) { harness.mutationStore.queueProgressUpserts(any(), any()) }
+        coVerify(exactly = 0) { harness.progressPreferences.saveProgress(any(), profileId = any()) }
     }
 
     @Test

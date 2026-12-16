@@ -47,6 +47,8 @@ data class WatchProgress(
         const val SOURCE_REMOTE_HISTORY = "remote_history"
         const val COMPLETED_THRESHOLD = 0.90f
         const val SIMKL_COMPLETED_THRESHOLD = 0.80f
+        // Brief starts (a few seconds or minutes) should not land in Continue Watching.
+        const val MIN_STORED_POSITION_MS = 300_000L
     }
 
     /**
@@ -70,6 +72,11 @@ data class WatchProgress(
      * No start threshold, same as NuvioMobile.
      */
     fun isInProgress(): Boolean = !isCompleted() && (position > 0L || progressPercentage > 0f)
+
+    /**
+     * Local playback only creates or updates progress after five minutes, or once completed.
+     */
+    fun shouldStoreLocalPlayback(): Boolean = isCompleted() || position >= MIN_STORED_POSITION_MS
 
     private fun completionThreshold(): Float =
         completionThresholdOverride?.takeIf { it.isFinite() && it > 0f && it <= 1f }

@@ -998,6 +998,7 @@ internal fun PlayerRuntimeController.saveWatchProgressInternal(position: Long, d
 
     val progress = currentWatchProgress(parentContentId, parentContentType, position, duration, System.currentTimeMillis())
         .copy(progressPercent = fallbackPercent)
+    if (!progress.shouldStoreLocalPlayback()) return
     val state = _uiState.value
     val activeAudio = state.serverAudioTracks.ifEmpty { state.audioTracks }.firstOrNull { it.isSelected }
     val resumeAudio = activeAudio?.let { progress.videoId to it.audioLanguage() }

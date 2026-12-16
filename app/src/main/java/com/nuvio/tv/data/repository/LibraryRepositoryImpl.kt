@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
+import com.nuvio.tv.domain.model.WatchedItem
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -229,6 +230,21 @@ class LibraryRepositoryImpl @Inject constructor(
         }
         triggerRemoteSync(profileId)
         return TrackingMembershipApplyResult()
+    }
+
+    /** Removes watched movies from the local Nuvio library (see [watchedMovieLibraryRemovals]). */
+    suspend fun removeWatchedMovies(watchedItems: List<WatchedItem>, profileId: Int) {
+        val firstPass = !libraryPreferences.hasRemovedWatchedMovies(profileId)
+        val removals = watchedMovieLibraryRemovals(
+            libraryItems = libraryPreferences.getAllItems(profileId),
+            watchedItems = watchedItems,
+            includeWatchedBeforeSaving = firstPass
+        )
+        removals.forEach { item ->
+            libraryPreferences.removeItem(itemId = item.id, itemType = item.type, profileId = profileId)
+        }
+        if (removals.isNotEmpty()) triggerRemoteSync(profileId)
+        if (firstPass && watchedItems.isNotEmpty()) libraryPreferences.markWatchedMoviesRemoved(profileId)
     }
 
     override suspend fun getMembershipSnapshot(item: LibraryEntryInput): ListMembershipSnapshot {

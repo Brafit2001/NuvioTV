@@ -228,8 +228,8 @@ class TrackingPlaybackScenariosTest {
             season = null,
             episode = null,
             episodeTitle = null,
-            position = 30_000L,
-            duration = 100_000L,
+            position = 1_800_000L,
+            duration = 6_000_000L,
             lastWatched = 100L
         )
 
@@ -244,8 +244,8 @@ class TrackingPlaybackScenariosTest {
             season = null,
             episode = null,
             episodeTitle = null,
-            position = 85_000L,
-            duration = 100_000L,
+            position = 5_100_000L,
+            duration = 6_000_000L,
             lastWatched = 200L
         )
 

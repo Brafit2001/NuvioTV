@@ -53,6 +53,7 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
     @Inject lateinit var imagePerformancePreferences: dagger.Lazy<ImagePerformancePreferences>
     @Inject lateinit var simklAnimeIdPreferenceHolder: dagger.Lazy<SimklAnimeIdPreferenceHolder>
     @Inject lateinit var serverUserStateProjection: dagger.Lazy<ServerUserStateProjection>
+    @Inject lateinit var watchedMovieLibraryCleanup: dagger.Lazy<com.nuvio.tv.data.repository.WatchedMovieLibraryCleanup>
     @Inject lateinit var baseOkHttpClient: dagger.Lazy<OkHttpClient>
 
     private val appStartupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -108,6 +109,7 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
             startupSyncService.get()
             androidTvChannelSyncService.get().start()
             serverUserStateProjection.get().start()
+            watchedMovieLibraryCleanup.get().start()
         }
     }
 
