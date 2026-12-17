@@ -67,8 +67,8 @@ fun LoadingOverlay(
 
     AnimatedVisibility(
         visible = visible,
-        enter = fadeIn(animationSpec = tween(250)),
-        exit = fadeOut(animationSpec = tween(200)),
+        enter = fadeIn(animationSpec = tween(180)),
+        exit = fadeOut(animationSpec = tween(80)),
         modifier = modifier
     ) {
         val context = LocalContext.current

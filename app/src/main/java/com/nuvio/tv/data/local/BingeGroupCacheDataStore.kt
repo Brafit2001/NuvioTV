@@ -5,7 +5,11 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.nuvio.tv.core.profile.ProfileManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -32,8 +36,19 @@ class BingeGroupCacheDataStore @Inject constructor(
         private const val MAX_ENTRY_AGE_MS = 90L * 24L * 60L * 60L * 1000L // 90 days
     }
 
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private fun store(profileId: Int = profileManager.activeProfileId.value) =
         factory.get(profileId, FEATURE)
+
+    fun replaceInBackground(contentId: String, bingeGroup: String?, filename: String? = null, infoHash: String? = null) {
+        val profileId = profileManager.activeProfileId.value
+        backgroundScope.launch {
+            runCatching {
+                replaceForProfile(profileId, contentId, bingeGroup, filename, infoHash)
+            }
+        }
+    }
 
     private fun prefKey(contentId: String) = stringPreferencesKey("$PREFIX_BG$contentId")
     private fun filenamePrefKey(contentId: String) = stringPreferencesKey("$PREFIX_FN$contentId")
@@ -49,9 +64,18 @@ class BingeGroupCacheDataStore @Inject constructor(
         }
     }
 
-    suspend fun replace(contentId: String, bingeGroup: String?, filename: String? = null, infoHash: String? = null) {
+    suspend fun replace(contentId: String, bingeGroup: String?, filename: String? = null, infoHash: String? = null) =
+        replaceForProfile(profileManager.activeProfileId.value, contentId, bingeGroup, filename, infoHash)
+
+    private suspend fun replaceForProfile(
+        profileId: Int,
+        contentId: String,
+        bingeGroup: String?,
+        filename: String? = null,
+        infoHash: String? = null
+    ) {
         val nowMs = System.currentTimeMillis()
-        store().edit { prefs ->
+        store(profileId).edit { prefs ->
             val value = bingeGroup?.takeIf { it.isNotBlank() }
             if (value == null) {
                 prefs.remove(prefKey(contentId))

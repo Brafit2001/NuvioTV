@@ -387,6 +387,7 @@ internal fun PlayerRuntimeController.startProgressUpdates() {
                                         "host=${currentStreamUrl.safePlaybackEventsHost()}"
                                 )
                                 finishLoadingDiagnostics("mpv_first_frame_ready")
+                                triggerDeferredAddonSubtitleFetchIfNeeded()
                                 if (_uiState.value.postPlayDismissedForCurrentEpisode) {
                                     _uiState.update { it.copy(postPlayDismissedForCurrentEpisode = false) }
                                 }

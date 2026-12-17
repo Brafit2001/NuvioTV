@@ -65,22 +65,14 @@ internal fun PlayerRuntimeController.preparePlaybackBeforeStart(
             )
         }
 
-        // Parallelize independent DataStore/DB startup reads to minimize TTFF.
-        val (loadedTrackPref, savedDelayMs, savedPlaybackSpeed) = coroutineScope {
-            val trackPrefDef = if (shouldLoadTrackPref && contentId != null) {
-                async { trackPreferenceDataStore.load(contentId)?.toTrackPreference() }
-            } else {
-                null
-            }
-            val delayDef = if (shouldLoadTrackPref && videoIdForDelay != null) {
-                async { trackPreferenceDataStore.loadSubtitleDelayMs(videoIdForDelay) }
-            } else {
-                null
-            }
-            val speedDef = if (contentIdForPrefs != null) {
-                async { trackPreferenceDataStore.loadPlaybackSpeed(contentIdForPrefs) }
-            } else {
-                null
+        // Parallelize independent DataStore/DB startup reads (single snapshot for track prefs) to minimize TTFF.
+        val startupPrefs = coroutineScope {
+            val prefsDef = async {
+                trackPreferenceDataStore.loadStartupSnapshot(
+                    contentId = contentIdForPrefs,
+                    videoId = videoIdForDelay,
+                    loadTrackPreference = shouldLoadTrackPref
+                )
             }
             val progressDef = if (partyPositionMs == null && loadSavedProgress) {
                 async { loadSavedProgressSuspend(currentSeason, currentEpisode) }
@@ -88,8 +80,11 @@ internal fun PlayerRuntimeController.preparePlaybackBeforeStart(
                 null
             }
             progressDef?.await()
-            Triple(trackPrefDef?.await(), delayDef?.await(), speedDef?.await())
+            prefsDef.await()
         }
+        val loadedTrackPref = startupPrefs.trackPreference?.toTrackPreference()
+        val savedDelayMs = startupPrefs.subtitleDelayMs
+        val savedPlaybackSpeed = startupPrefs.playbackSpeed
 
         if (shouldLoadTrackPref) {
             if (contentId != null) {

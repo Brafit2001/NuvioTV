@@ -15,8 +15,16 @@ import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.core.torrent.TorrentSettings
 import com.nuvio.tv.core.torrent.TorrentService
 import com.nuvio.tv.core.torrent.TorrentState
+import com.nuvio.tv.core.player.DolbyVisionBaseLayerPolicy
+import com.nuvio.tv.core.player.DoviBridge
 import com.nuvio.tv.core.player.StreamAutoPlayPolicy
 import com.nuvio.tv.core.player.StreamAutoPlaySelector
+import com.nuvio.tv.data.local.InternalPlayerEngine
+import com.nuvio.tv.ui.screens.player.NuvioMpvSurfaceView
+import com.nuvio.tv.ui.screens.player.PlayerPlaybackNetworking
+import com.nuvio.tv.ui.screens.player.StartupStreamPrebuffer
+import com.nuvio.tv.ui.screens.settings.MemoryBudget
+import java.util.Locale
 import com.nuvio.tv.core.tracking.TrackingMediaKind
 import com.nuvio.tv.core.tracking.TrackingMediaReference
 import com.nuvio.tv.core.tracking.TrackingScrobbleAction
@@ -85,6 +93,7 @@ import javax.inject.Inject
 private const val TAG = "StreamScreenViewModel"
 private const val DIRECT_AUTOPLAY_HARD_TIMEOUT_MS = 60_000L
 private const val STREAM_BADGE_BATCH_SIZE = 50
+private const val FOCUS_PREWARM_DEBOUNCE_MS = 80L
 
 @HiltViewModel
 class StreamScreenViewModel @Inject constructor(
@@ -129,6 +138,15 @@ class StreamScreenViewModel @Inject constructor(
     private var pendingCacheSaveJob: Job? = null
     private var streamBadgePresentationJob: Job? = null
     private var playbackMetaVideos: List<Video>? = null
+    private var prewarmJob: Job? = null
+    private var focusPrewarmJob: Job? = null
+    private var focusedAudioLanguage: String? = null
+    private var latestAudioChoices: List<MovieAudioChoice> = emptyList()
+    private val prewarmedStreamKeys = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    @Volatile
+    private var cachedAudioChoices: Pair<List<Stream>, List<MovieAudioChoice>>? = null
+    @Volatile
+    private var launchedPlaybackUrl: String? = null
 
     private val embeddedStreamGroupName: String by lazy {
         context.getString(R.string.stream_embedded_group)
@@ -214,40 +232,180 @@ class StreamScreenViewModel @Inject constructor(
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
-    internal suspend fun audioChoices(streams: List<Stream>): List<MovieAudioChoice> = withContext(Dispatchers.Default) {
-        val settings = debridSettings.settings.first()
-        movieAudioChoices(readyPlaybackSources(streams, settings, p2pEnabled.first()), settings, title)
+    internal suspend fun audioChoices(streams: List<Stream>): List<MovieAudioChoice> {
+        cachedAudioChoices?.let { (cachedStreams, cachedChoices) ->
+            if (cachedStreams === streams) return cachedChoices
+        }
+        return withContext(Dispatchers.Default) {
+            val settings = debridSettings.settings.first()
+            val computed = movieAudioChoices(readyPlaybackSources(streams, settings, p2pEnabled.first()), settings, title)
+            cachedAudioChoices = streams to computed
+            computed
+        }
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    internal fun prewarmMovieAudioChoices(choices: List<MovieAudioChoice>) {
+        latestAudioChoices = choices
+        if (choices.isEmpty() || launchedPlaybackUrl != null) return
+        val maxTargets = if (MemoryBudget.isLowRamTier) 1 else 2
+        val targetLanguages = buildList {
+            val focused = focusedAudioLanguage?.takeIf { lang -> choices.any { it.language == lang } }
+                ?: choices.first().language
+            add(focused)
+            if (maxTargets > 1) {
+                val deviceLang = preferredDeviceAudioCode()
+                val secondary = choices.firstOrNull { it.language == deviceLang && it.language !in this }?.language
+                    ?: choices.firstOrNull { it.language !in this }?.language
+                if (secondary != null) add(secondary)
+            }
+        }
+        val streamsToWarm = targetLanguages.mapNotNull { lang ->
+            choices.firstOrNull { it.language == lang }?.streams?.firstOrNull()
+        }
+        if (streamsToWarm.isEmpty()) return
+        prewarmJob?.cancel()
+        prewarmJob = viewModelScope.launch(Dispatchers.IO) {
+            streamsToWarm.forEach { stream ->
+                launch { prewarmCandidateStream(stream) }
+            }
+        }
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    internal fun onAudioChoiceFocused(language: String) {
+        if (focusedAudioLanguage == language) return
+        focusedAudioLanguage = language
+        if (launchedPlaybackUrl != null) return
+        val topStream = latestAudioChoices.firstOrNull { it.language == language }?.streams?.firstOrNull()
+            ?: return
+        focusPrewarmJob?.cancel()
+        focusPrewarmJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(FOCUS_PREWARM_DEBOUNCE_MS)
+            prewarmCandidateStream(topStream)
+        }
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    internal fun clearPrewarmedStreams() {
+        prewarmJob?.cancel()
+        prewarmJob = null
+        focusPrewarmJob?.cancel()
+        focusPrewarmJob = null
+        if (launchedPlaybackUrl == null) {
+            StartupStreamPrebuffer.cancelAll()
+        }
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private suspend fun prewarmCandidateStream(stream: Stream) {
+        if (stream.serverTarget != null || stream.youTubeIdToResolve() != null || stream.isExternal()) return
+        val key = stream.getStreamUrl() ?: stream.stableKey()
+        if (!prewarmedStreamKeys.add(key)) return
+        try {
+            if (directDebridResolver.shouldResolveToPlayableStream(stream)) {
+                val result = directDebridResolver.resolve(stream, season, episode)
+                if (result is DirectDebridResolveResult.Success && result.url.isNotBlank()) {
+                    StartupStreamPrebuffer.prewarm(
+                        url = result.url,
+                        headers = emptyMap(),
+                        filename = result.filename ?: stream.behaviorHints?.filename
+                    )
+                }
+            } else if (!stream.isTorrent()) {
+                val url = stream.getStreamUrl()?.takeIf { it.isNotBlank() } ?: return
+                StartupStreamPrebuffer.prewarm(
+                    url = url,
+                    headers = stream.behaviorHints?.proxyHeaders?.request.orEmpty(),
+                    filename = stream.behaviorHints?.filename
+                )
+            }
+        } catch (error: CancellationException) {
+            prewarmedStreamKeys.remove(key)
+            throw error
+        } catch (_: Exception) {
+            prewarmedStreamKeys.remove(key)
+        }
+    }
+
+    private fun preferredDeviceAudioCode(): String? {
+        val locale = Locale.getDefault()
+        return audioCode(locale.toLanguageTag()) ?: audioCode(locale.language)
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun prewarmPlayerRuntimeAsync() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { PlayerPlaybackNetworking.playbackHttpClient }
+            runCatching {
+                val bridgeLoaded = DoviBridge.isLibraryLoaded
+                DolbyVisionBaseLayerPolicy.resolve(context, bridgeLoaded)
+            }
+            runCatching {
+                val engine = playerSettingsDataStore.playerSettings.first().internalPlayerEngine
+                if (engine != InternalPlayerEngine.EXOPLAYER) {
+                    NuvioMpvSurfaceView.prepareAssets(context)
+                }
+            }
+        }
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     internal suspend fun resolveHomePlayback(pick: String?): StreamPlaybackInfo? {
+        prewarmJob?.cancel()
+        focusPrewarmJob?.cancel()
         val resume = homePlayback == "resume"
         val previous = if (resume) streamLinkCacheDataStore.getValid(streamCacheKey, Long.MAX_VALUE) else null
         val language = if (resume) {
             trackPreferences.resumeAudio(playbackProfileId, videoId)
                 ?: contentId?.let { trackPreferences.load(it)?.audioLanguage?.let(::audioCode) }
         } else pick
-        if (resume) uiState.first { it.allStreams.isNotEmpty() || it.sourcesComplete }
-        val state = withTimeoutOrNull(1_500) {
-            uiState.first { state ->
-                state.sourcesComplete || (previous != null && state.allStreams.any(previous::matches))
-            }
-        } ?: uiState.value
         val p2p = p2pEnabled.first()
-        val sources = withContext(Dispatchers.Default) {
-            val settings = debridSettings.settings.first()
-            val ready = readyPlaybackSources(state.allStreams, settings, p2p)
-            if (resume) resumePlaybackSources(ready, previous, language, settings, title)
-            else movieAudioChoices(ready, settings, title).firstOrNull { it.language == pick }?.streams.orEmpty()
+        val sources = if (resume) {
+            uiState.first { it.allStreams.isNotEmpty() || it.sourcesComplete }
+            val state = withTimeoutOrNull(1_500) {
+                uiState.first { state ->
+                    state.sourcesComplete || (previous != null && state.allStreams.any(previous::matches))
+                }
+            } ?: uiState.value
+            withContext(Dispatchers.Default) {
+                val settings = debridSettings.settings.first()
+                val ready = readyPlaybackSources(state.allStreams, settings, p2p)
+                resumePlaybackSources(ready, previous, language, settings, title)
+            }
+        } else {
+            // The user already chose a language shown in the picker: use matching sources right
+            // away instead of blocking 1.5s for slower addons to finish.
+            val immediate = audioChoices(uiState.value.allStreams)
+                .firstOrNull { it.language == pick }
+                ?.streams
+                .orEmpty()
+            if (immediate.isNotEmpty() || uiState.value.sourcesComplete) {
+                immediate
+            } else {
+                val waitedState = withTimeoutOrNull(1_500) {
+                    uiState.first { state ->
+                        state.sourcesComplete ||
+                            audioChoices(state.allStreams).any { it.language == pick && it.streams.isNotEmpty() }
+                    }
+                } ?: uiState.value
+                audioChoices(waitedState.allStreams)
+                    .firstOrNull { it.language == pick }
+                    ?.streams
+                    .orEmpty()
+            }
         }
         for ((index, stream) in sources.withIndex()) {
             val info = resolveStreamForPlayback(stream) ?: continue
-            if (info.isExternal || (info.isTorrent && !p2p) || playbackUrlFor(info) == null) continue
-            awaitStreamLinkCacheSave()
+            val playUrl = playbackUrlFor(info)
+            if (info.isExternal || (info.isTorrent && !p2p) || playUrl == null) continue
+            launchedPlaybackUrl = playUrl
+            StartupStreamPrebuffer.cancelExcept(playUrl, info.headers.orEmpty())
             rememberPlayedPlugin(info.bingeGroup)
-            persistBingeGroupForPlayback(info)
+            persistBingeGroupInBackground(info)
             onInternalPlayerLaunching()
             if (language != null) {
-                MovieAudioFallbacks.set(playbackUrlFor(info), playbackProfileId, language, sources.drop(index + 1))
+                MovieAudioFallbacks.set(playUrl, playbackProfileId, language, sources.drop(index + 1))
             }
             return info.copy(requestedAudio = language)
         }
@@ -351,6 +509,9 @@ class StreamScreenViewModel @Inject constructor(
             observeStreamBadges()
         }
         loadStreams()
+        if (homePlayback != null) {
+            prewarmPlayerRuntimeAsync()
+        }
     }
 
     /** Home playback fell back to the manual stream list. */
@@ -1320,6 +1481,12 @@ class StreamScreenViewModel @Inject constructor(
             return getStreamForPlayback(stream, saveLastLink)
         }
 
+        // Fast path: speculative prewarm already resolved and cached this debrid stream.
+        directDebridResolver.cachedPlayableStream(stream, season, episode)?.let { cachedStream ->
+            Log.d(TAG, "resolveStreamForPlayback: instant cache hit for stream=${stream.name}")
+            return getStreamForPlayback(cachedStream, saveLastLink)
+        }
+
         Log.d(TAG, "resolveStreamForPlayback: starting debrid resolve for stream=${stream.name} addon=${stream.addonName}")
         val resolveStartMs = System.currentTimeMillis()
 
@@ -1365,27 +1532,25 @@ class StreamScreenViewModel @Inject constructor(
                     videoSize = result.videoSize ?: basePlaybackInfo.videoSize
                 )
                 StreamSidecarSubtitles.set(result.url, stream.subtitles)
-                // Save resolved URL to cache for reuse last link
+                // Save resolved URL to cache for reuse last link off the navigation critical path
                 if (!result.url.isNullOrBlank()) {
-                    pendingCacheSaveJob = viewModelScope.launch {
-                        streamLinkCacheDataStore.save(
-                            contentKey = streamCacheKey,
-                            url = result.url,
-                            streamName = resolved.streamName,
-                            headers = null,
-                            filename = resolved.filename,
-                            videoHash = resolved.videoHash,
-                            videoSize = resolved.videoSize,
-                            infoHash = resolved.infoHash,
-                            fileIdx = resolved.fileIdx,
-                            bingeGroup = resolved.bingeGroup,
-                            contentLanguage = contentLanguage,
-                            year = resolved.year,
-                            addonName = resolved.addonName,
-                            addonLogo = resolved.addonLogo,
-                            streamDescription = resolved.streamDescription
-                        )
-                    }
+                    streamLinkCacheDataStore.saveInBackground(
+                        contentKey = streamCacheKey,
+                        url = result.url,
+                        streamName = resolved.streamName,
+                        headers = null,
+                        filename = resolved.filename,
+                        videoHash = resolved.videoHash,
+                        videoSize = resolved.videoSize,
+                        infoHash = resolved.infoHash,
+                        fileIdx = resolved.fileIdx,
+                        bingeGroup = resolved.bingeGroup,
+                        contentLanguage = contentLanguage,
+                        year = resolved.year,
+                        addonName = resolved.addonName,
+                        addonLogo = resolved.addonLogo,
+                        streamDescription = resolved.streamDescription
+                    )
                 }
                 resolved
             }
@@ -1612,33 +1777,36 @@ class StreamScreenViewModel @Inject constructor(
 
         val url = playbackInfo.url
         if (saveLastLink && !url.isNullOrBlank() && !playbackInfo.isExternal) {
-            pendingCacheSaveJob = viewModelScope.launch {
-                streamLinkCacheDataStore.save(
-                    contentKey = streamCacheKey,
-                    url = url,
-                    streamName = playbackInfo.streamName,
-                    headers = playbackInfo.headers,
-                    filename = playbackInfo.filename,
-                    videoHash = playbackInfo.videoHash,
-                    videoSize = playbackInfo.videoSize,
-                    infoHash = playbackInfo.infoHash,
-                    fileIdx = playbackInfo.fileIdx,
-                    bingeGroup = playbackInfo.bingeGroup,
-                    contentLanguage = contentLanguage,
-                    year = playbackInfo.year,
-                    audioDelayMs = playbackInfo.audioDelayMs,
-                    audioDelayLanguage = playbackInfo.audioDelayLanguage,
-                    addonName = playbackInfo.addonName,
-                    addonLogo = playbackInfo.addonLogo,
-                    streamDescription = playbackInfo.streamDescription
-                )
-            }
+            streamLinkCacheDataStore.saveInBackground(
+                contentKey = streamCacheKey,
+                url = url,
+                streamName = playbackInfo.streamName,
+                headers = playbackInfo.headers,
+                filename = playbackInfo.filename,
+                videoHash = playbackInfo.videoHash,
+                videoSize = playbackInfo.videoSize,
+                infoHash = playbackInfo.infoHash,
+                fileIdx = playbackInfo.fileIdx,
+                bingeGroup = playbackInfo.bingeGroup,
+                contentLanguage = contentLanguage,
+                year = playbackInfo.year,
+                audioDelayMs = playbackInfo.audioDelayMs,
+                audioDelayLanguage = playbackInfo.audioDelayLanguage,
+                addonName = playbackInfo.addonName,
+                addonLogo = playbackInfo.addonLogo,
+                streamDescription = playbackInfo.streamDescription
+            )
         }
         return playbackInfo
     }
 
     suspend fun awaitStreamLinkCacheSave() {
         pendingCacheSaveJob?.join()
+    }
+
+    private fun persistBingeGroupInBackground(playbackInfo: StreamPlaybackInfo) {
+        val cid = playbackInfo.contentId?.takeIf { it.isNotBlank() } ?: return
+        bingeGroupCacheDataStore.replaceInBackground(cid, playbackInfo.bingeGroup, playbackInfo.filename, playbackInfo.infoHash)
     }
 
     private suspend fun persistBingeGroupForPlayback(playbackInfo: StreamPlaybackInfo) {
@@ -1651,16 +1819,20 @@ class StreamScreenViewModel @Inject constructor(
         val bg = stream.behaviorHints?.bingeGroup
         val fn = stream.behaviorHints?.filename
         val ih = stream.infoHash
-        viewModelScope.launch {
-            bingeGroupCacheDataStore.replace(cid, bg, fn, ih)
-        }
+        bingeGroupCacheDataStore.replaceInBackground(cid, bg, fn, ih)
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     override fun onCleared() {
         super.onCleared()
         if (isTorrentStreamStarted && !externalPlaybackTracker.isOwningTorrentStream) {
             torrentService.stopStream()
             isTorrentStreamStarted = false
+        }
+        prewarmJob?.cancel()
+        focusPrewarmJob?.cancel()
+        if (launchedPlaybackUrl == null) {
+            StartupStreamPrebuffer.cancelAll()
         }
         externalOverlayHideJob?.cancel()
         streamLoadScope?.cancel()

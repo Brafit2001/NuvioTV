@@ -122,6 +122,34 @@ internal suspend fun PlayerRuntimeController.fetchAddonSubtitlesNow(
     )
 }
 
+private const val DEFERRED_ADDON_SUBTITLE_FALLBACK_MS = 4_000L
+
+/**
+ * Defers addon subtitle fetching (and its OpenSubtitlesHasher Range requests against the same
+ * video CDN host) until the first frame renders, with a fallback timer so paused/slow streams
+ * still receive subtitles.
+ */
+internal fun PlayerRuntimeController.scheduleDeferredAddonSubtitleFetch() {
+    pendingAddonSubtitleFetchJob?.cancel()
+    if (hasTriggeredAddonSubtitleFetchForCurrentStream) return
+    if (hasRenderedFirstFrame) {
+        triggerDeferredAddonSubtitleFetchIfNeeded()
+        return
+    }
+    pendingAddonSubtitleFetchJob = scope.launch {
+        delay(DEFERRED_ADDON_SUBTITLE_FALLBACK_MS)
+        triggerDeferredAddonSubtitleFetchIfNeeded()
+    }
+}
+
+internal fun PlayerRuntimeController.triggerDeferredAddonSubtitleFetchIfNeeded() {
+    if (hasTriggeredAddonSubtitleFetchForCurrentStream) return
+    hasTriggeredAddonSubtitleFetchForCurrentStream = true
+    pendingAddonSubtitleFetchJob?.cancel()
+    pendingAddonSubtitleFetchJob = null
+    fetchAddonSubtitles()
+}
+
 internal fun PlayerRuntimeController.fetchAddonSubtitles() {
     if (buildSubtitleFetchRequest() == null) {
         publishStreamSidecarSubtitlesWithoutAddonFetch()

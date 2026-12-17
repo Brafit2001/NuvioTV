@@ -280,8 +280,13 @@ internal class PlayerMediaSourceFactory(private val context: Context) {
         } else {
             httpDataSourceFactory
         }
+        val prebufferedProgressiveFactory: DataSource.Factory = if (!isLoopbackUrl(url)) {
+            StartupPrebufferDataSource.Factory(networkProgressiveFactory, sanitizedHeaders)
+        } else {
+            networkProgressiveFactory
+        }
         val progressiveUpstreamFactory: DataSource.Factory =
-            RedirectReportingDataSource.Factory(networkProgressiveFactory, url) { resolvedUrl ->
+            RedirectReportingDataSource.Factory(prebufferedProgressiveFactory, url) { resolvedUrl ->
                 onStreamRedirected?.invoke(url, resolvedUrl)
             }
 

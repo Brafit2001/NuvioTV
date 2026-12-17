@@ -130,7 +130,68 @@ class TrackPreferenceDataStore @Inject constructor(
     suspend fun loadPlaybackSpeed(contentId: String): Float? {
         return (store().data.first().asMap()[floatKey(PLAYBACK_SPEED, contentId)] as? Number)?.toFloat()
     }
+
+    /**
+     * Reads persisted track preference, subtitle delay, and playback speed in a single
+     * DataStore snapshot to avoid three separate startup reads.
+     */
+    suspend fun loadStartupSnapshot(
+        contentId: String?,
+        videoId: String?,
+        loadTrackPreference: Boolean
+    ): StartupTrackPreferences {
+        if (contentId == null && videoId == null) {
+            return StartupTrackPreferences(null, null, null)
+        }
+        val prefs = store().data.first()
+        val trackPref = if (loadTrackPreference && contentId != null) {
+            val subType = prefs[key(SUB_TYPE, contentId)]
+            val audioLang = prefs[key(AUDIO_LANG, contentId)]
+            val audioName = prefs[key(AUDIO_NAME, contentId)]
+            val audioTrackId = prefs[key(AUDIO_TRACK_ID, contentId)]
+            if (subType == null && audioLang == null && audioName == null && audioTrackId == null) {
+                null
+            } else {
+                PersistedTrackPreference(
+                    subtitleType = subType,
+                    subtitleLanguage = prefs[key(SUB_LANG, contentId)],
+                    subtitleName = prefs[key(SUB_NAME, contentId)],
+                    subtitleTrackId = prefs[key(SUB_TRACK_ID, contentId)],
+                    subtitleIsForced = prefs[key(SUB_IS_FORCED, contentId)]?.toBooleanStrictOrNull(),
+                    addonSubtitleId = prefs[key(SUB_ADDON_ID, contentId)],
+                    addonSubtitleUrl = prefs[key(SUB_ADDON_URL, contentId)],
+                    addonSubtitleAddonName = prefs[key(SUB_ADDON_NAME, contentId)],
+                    audioLanguage = audioLang,
+                    audioName = audioName,
+                    audioTrackId = audioTrackId
+                )
+            }
+        } else {
+            null
+        }
+        val subtitleDelayMs = if (loadTrackPreference && videoId != null) {
+            prefs[intKey(SUB_DELAY_MS, videoId)]
+        } else {
+            null
+        }
+        val playbackSpeed = if (contentId != null) {
+            (prefs.asMap()[floatKey(PLAYBACK_SPEED, contentId)] as? Number)?.toFloat()
+        } else {
+            null
+        }
+        return StartupTrackPreferences(
+            trackPreference = trackPref,
+            subtitleDelayMs = subtitleDelayMs,
+            playbackSpeed = playbackSpeed
+        )
+    }
 }
+
+data class StartupTrackPreferences(
+    val trackPreference: PersistedTrackPreference?,
+    val subtitleDelayMs: Int?,
+    val playbackSpeed: Float?
+)
 
 data class PersistedTrackPreference(
     val subtitleType: String?,

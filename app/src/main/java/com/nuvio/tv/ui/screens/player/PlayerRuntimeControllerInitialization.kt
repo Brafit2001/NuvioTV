@@ -247,7 +247,7 @@ internal fun PlayerRuntimeController.initializePlayer(
             // Re-apply on every (re)initialization without dropping the user's tweak on the current stream.
             applyEffectiveAudioDelay()
             cachedDecoderPriority = playerSettings.decoderPriority
-            val preferredAudioLanguages = movieAudio?.let { listOf(it.language) } ?: resolvePreferredAudioLanguages(
+            val preferredAudioLanguages = movieAudio?.let { preferredAudioLanguagesFor(it.language) } ?: resolvePreferredAudioLanguages(
                 preferredAudioLanguage = playerSettings.preferredAudioLanguage,
                 secondaryPreferredAudioLanguage = playerSettings.secondaryPreferredAudioLanguage,
                 deviceLanguages = resolveDeviceAudioLanguages(),
@@ -352,7 +352,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                     assets.await()
                     if (!afrPreflightGate.isCurrent(afrPreflightToken)) return@launch
                     initializeMpvPlayer(url = url, headers = headers, allowEngineFailover = allowEngineFailover)
-                    fetchAddonSubtitles()
+                    scheduleDeferredAddonSubtitleFetch()
                 } finally {
                     mpvInitializationInProgress = false
                 }
@@ -625,6 +625,12 @@ internal fun PlayerRuntimeController.initializePlayer(
                             "(1.5s back buffer, no VOD cache) host=${url.safeHost()}"
                 )
                 DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(
+                        DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
+                        DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
+                        NuvioExoPlayerPerformanceHelper.FAST_STARTUP_BUFFER_FOR_PLAYBACK_MS,
+                        NuvioExoPlayerPerformanceHelper.FAST_REBUFFER_FOR_PLAYBACK_MS
+                    )
                     .setBackBuffer(1_500, /* retainBackBufferFromKeyframe = */ true)
                     .build()
             }
@@ -1194,6 +1200,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                 // so onRenderedFirstFrame() never fires — TunneledFirstReady starts on READY.
                 playWhenReady = false
                 prepare()
+                armMovieAudioPrepareTimeout()
 
                 addListener(object : Player.Listener {
                     override fun onPositionDiscontinuity(
@@ -1367,7 +1374,10 @@ internal fun PlayerRuntimeController.initializePlayer(
                                     }
                                     // Read here unless onRenderedFirstFrame() already did:
                                     // marking the frame rendered keeps it from reading later.
-                                    if (!firstFrameAlreadyRendered) loadExoChapters()
+                                    if (!firstFrameAlreadyRendered) {
+                                        loadExoChapters()
+                                        triggerDeferredAddonSubtitleFetchIfNeeded()
+                                    }
                                 }
                                 is PlayerStartupPlaybackPolicy.ReadyAction.ColdStartPrime -> {
                                     if (action.setPlayWhenReady && movieAudio == null) {
@@ -1525,6 +1535,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                         if (isFirstFrame) {
                             currentDiagnostics = recordFirstFrameDiagnostics(this@apply, currentDiagnostics, playerSettings)
                             loadExoChapters()
+                            triggerDeferredAddonSubtitleFetchIfNeeded()
                         }
                     }
 
@@ -1692,6 +1703,9 @@ internal fun PlayerRuntimeController.initializePlayer(
                         }
 
                         // ── Main Engine Failover ──
+                        if (!hasRenderedFirstFrame && movieAudio?.remaining?.isNotEmpty() == true && tryNextMovieAudioSource()) {
+                            return
+                        }
                         if (maybeAutoSwitchInternalPlayerOnStartupError(detailedError = detailedError, allowEngineFailover = allowEngineFailover)) {
                             return
                         }
@@ -1960,7 +1974,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                 })
             }
             if (!startupSubtitlePreparation.fetchCompleted) {
-                fetchAddonSubtitles()
+                scheduleDeferredAddonSubtitleFetch()
             }
         } catch (e: Exception) {
             if (
@@ -2158,6 +2172,9 @@ internal fun PlayerRuntimeController.buildStartupSubtitleConfigurations(startupS
 internal fun PlayerRuntimeController.resetLoadingOverlayForNewStream() {
     cancelFirstFrameWatchdog()
     cancelStallWatchdog()
+    pendingAddonSubtitleFetchJob?.cancel()
+    pendingAddonSubtitleFetchJob = null
+    hasTriggeredAddonSubtitleFetchForCurrentStream = false
     val preparingMessage = context.getString(R.string.player_loading_preparing)
     resetLoadingDiagnostics(
         phase = "preparing",

@@ -6,6 +6,7 @@ import com.nuvio.tv.domain.model.Stream
 import com.nuvio.tv.ui.screens.player.MovieAudioFallbacks
 import com.nuvio.tv.ui.screens.player.TrackInfo
 import com.nuvio.tv.ui.screens.player.matchingMovieAudio
+import com.nuvio.tv.ui.screens.player.preferredAudioLanguagesFor
 import com.nuvio.tv.domain.model.WatchProgress
 import com.nuvio.tv.ui.screens.home.ContinueWatchingItem
 import com.nuvio.tv.ui.screens.home.HomeUiState
@@ -108,5 +109,12 @@ class MovieAudioTest {
         assertTrue(MovieAudioFallbacks.take("other", 1, "es").isEmpty())
         assertEquals(sources, MovieAudioFallbacks.take("movie", 1, "es"))
         assertTrue(MovieAudioFallbacks.take("movie", 1, "es").isEmpty())
+    }
+
+    @Test fun preferredAudioLanguagesExpandRegionalVariantsAndIso3Codes() {
+        assertEquals(listOf("es-es", "es", "spa"), preferredAudioLanguagesFor("es"))
+        assertEquals(listOf("es-419", "es-mx", "es-la", "es", "spa"), preferredAudioLanguagesFor("es-419"))
+        assertEquals(listOf("pt-br", "pt", "por"), preferredAudioLanguagesFor("pt-br"))
+        assertEquals(listOf("en", "eng"), preferredAudioLanguagesFor("en"))
     }
 }

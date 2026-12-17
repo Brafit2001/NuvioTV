@@ -5,7 +5,11 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.nuvio.tv.core.profile.ProfileManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
@@ -45,10 +49,106 @@ class StreamLinkCacheDataStore @Inject constructor(
         private const val MAX_ENTRY_AGE_MS = 168L * 60L * 60L * 1000L // 7 days (matches max configurable cache hours)
     }
 
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private fun store(profileId: Int = profileManager.activeProfileId.value) =
         factory.get(profileId, FEATURE)
 
+    /**
+     * Persists a link off the navigation critical path on a singleton IO scope so leaving
+     * StreamScreen (which cancels viewModelScope) cannot drop the write.
+     */
+    fun saveInBackground(
+        contentKey: String,
+        url: String,
+        streamName: String,
+        headers: Map<String, String>?,
+        filename: String? = null,
+        videoHash: String? = null,
+        videoSize: Long? = null,
+        infoHash: String? = null,
+        fileIdx: Int? = null,
+        sources: List<String>? = null,
+        bingeGroup: String? = null,
+        contentLanguage: String? = null,
+        year: String? = null,
+        audioDelayMs: Int? = null,
+        audioDelayLanguage: String? = null,
+        addonName: String? = null,
+        addonLogo: String? = null,
+        streamDescription: String? = null
+    ) {
+        val profileId = profileManager.activeProfileId.value
+        backgroundScope.launch {
+            runCatching {
+                saveForProfile(
+                    profileId = profileId,
+                    contentKey = contentKey,
+                    url = url,
+                    streamName = streamName,
+                    headers = headers,
+                    filename = filename,
+                    videoHash = videoHash,
+                    videoSize = videoSize,
+                    infoHash = infoHash,
+                    fileIdx = fileIdx,
+                    sources = sources,
+                    bingeGroup = bingeGroup,
+                    contentLanguage = contentLanguage,
+                    year = year,
+                    audioDelayMs = audioDelayMs,
+                    audioDelayLanguage = audioDelayLanguage,
+                    addonName = addonName,
+                    addonLogo = addonLogo,
+                    streamDescription = streamDescription
+                )
+            }
+        }
+    }
+
     suspend fun save(
+        contentKey: String,
+        url: String,
+        streamName: String,
+        headers: Map<String, String>?,
+        filename: String? = null,
+        videoHash: String? = null,
+        videoSize: Long? = null,
+        infoHash: String? = null,
+        fileIdx: Int? = null,
+        sources: List<String>? = null,
+        bingeGroup: String? = null,
+        contentLanguage: String? = null,
+        year: String? = null,
+        audioDelayMs: Int? = null,
+        audioDelayLanguage: String? = null,
+        addonName: String? = null,
+        addonLogo: String? = null,
+        streamDescription: String? = null
+    ) = saveForProfile(
+        profileId = profileManager.activeProfileId.value,
+        contentKey = contentKey,
+        url = url,
+        streamName = streamName,
+        headers = headers,
+        filename = filename,
+        videoHash = videoHash,
+        videoSize = videoSize,
+        infoHash = infoHash,
+        fileIdx = fileIdx,
+        sources = sources,
+        bingeGroup = bingeGroup,
+        contentLanguage = contentLanguage,
+        year = year,
+        audioDelayMs = audioDelayMs,
+        audioDelayLanguage = audioDelayLanguage,
+        addonName = addonName,
+        addonLogo = addonLogo,
+        streamDescription = streamDescription
+    )
+
+    private suspend fun saveForProfile(
+        profileId: Int,
         contentKey: String,
         url: String,
         streamName: String,
@@ -90,7 +190,7 @@ class StreamLinkCacheDataStore @Inject constructor(
             streamDescription?.let { put("streamDescription", it) }
         }.toString()
 
-        store().edit { prefs ->
+        store(profileId).edit { prefs ->
             prefs[cachePrefKey(contentKey)] = payload
             pruneEntries(prefs, nowMs)
         }

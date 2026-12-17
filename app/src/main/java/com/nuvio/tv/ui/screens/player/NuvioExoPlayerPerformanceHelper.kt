@@ -57,6 +57,10 @@ object NuvioExoPlayerPerformanceHelper {
     const val DEFAULT_NUVIO_TARGET_BUFFER_BYTES = DEFAULT_NUVIO_TARGET_BUFFER_MB * 1024 * 1024
     const val DEFAULT_NUVIO_MIN_BUFFER_MS = 15_000
     const val DEFAULT_NUVIO_MAX_BUFFER_MS = 45_000
+    // Fast initial start threshold: ~1s cushion prevents immediate post-start rebuffers on 4K
+    // streams over TV Wi-Fi while still starting much faster than stock 2.5s / 5s defaults.
+    const val FAST_STARTUP_BUFFER_FOR_PLAYBACK_MS = 1_000
+    const val FAST_REBUFFER_FOR_PLAYBACK_MS = 2_000
     // Native holds its buffers in the arena rather than the java heap, so it can afford a back
     // buffer that keeps a short seek back off the network.
     const val DEFAULT_NUVIO_BACK_BUFFER_MS = 15_000
@@ -75,10 +79,10 @@ object NuvioExoPlayerPerformanceHelper {
     var maxBufferMs: Int = DEFAULT_NUVIO_MAX_BUFFER_MS
 
     @Volatile
-    var bufferForPlaybackMs: Int = 3_000
+    var bufferForPlaybackMs: Int = FAST_STARTUP_BUFFER_FOR_PLAYBACK_MS
 
     @Volatile
-    var bufferForPlaybackAfterRebufferMs: Int = 3_000
+    var bufferForPlaybackAfterRebufferMs: Int = FAST_REBUFFER_FOR_PLAYBACK_MS
 
     @Volatile
     var backBufferMs: Int = DEFAULT_NUVIO_BACK_BUFFER_MS
@@ -102,8 +106,8 @@ object NuvioExoPlayerPerformanceHelper {
         
         minBufferMs = if (customBuffers) bufferSettings.minBufferMs else DEFAULT_NUVIO_MIN_BUFFER_MS
         maxBufferMs = if (customBuffers) bufferSettings.maxBufferMs else DEFAULT_NUVIO_MAX_BUFFER_MS
-        bufferForPlaybackMs = if (customBuffers) bufferSettings.bufferForPlaybackMs else 3_000
-        bufferForPlaybackAfterRebufferMs = if (customBuffers) bufferSettings.bufferForPlaybackAfterRebufferMs else 3_000
+        bufferForPlaybackMs = if (customBuffers) bufferSettings.bufferForPlaybackMs else FAST_STARTUP_BUFFER_FOR_PLAYBACK_MS
+        bufferForPlaybackAfterRebufferMs = if (customBuffers) bufferSettings.bufferForPlaybackAfterRebufferMs else FAST_REBUFFER_FOR_PLAYBACK_MS
         backBufferMs = if (customBuffers) bufferSettings.backBufferDurationMs else DEFAULT_NUVIO_BACK_BUFFER_MS
 
         val safeLimitMb = getSafeNativeMemoryLimitMb(context)
@@ -323,8 +327,8 @@ object NuvioExoPlayerPerformanceHelper {
                 .setBufferDurationsMs(
                     DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
                     70_000,
-                    DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
-                    5_000
+                    FAST_STARTUP_BUFFER_FOR_PLAYBACK_MS,
+                    FAST_REBUFFER_FOR_PLAYBACK_MS
                 )
                 .build()
         }

@@ -32,6 +32,7 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
     private var requestedMediaUrl: String? = null
     private var pathAtMediaRequest: String? = null
     private var hardwareDecodeMode: MpvHardwareDecodeMode = MpvHardwareDecodeMode.AUTO_SAFE
+    private var preferredAudioLanguages: List<String> = emptyList()
     private var hi10pGnextSoftwareFallbackActive = false
     private var appliedHi10pGnextSoftwareFallback: Boolean? = null
     private var cachedTrackList: MpvTrackListCache? = null
@@ -286,12 +287,13 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
     }
 
     fun applyAudioLanguagePreferences(languages: List<String>) {
-        if (!initialized) return
         val normalized = languages
             .mapNotNull { language ->
                 language.trim().takeIf { it.isNotBlank() }
             }
             .distinct()
+        preferredAudioLanguages = normalized
+        if (!initialized) return
         runCatching {
             // Empty value resets language preference back to default behavior.
             mpv.setPropertyString("alang", normalized.joinToString(","))
@@ -767,6 +769,9 @@ class NuvioMpvSurfaceView @JvmOverloads constructor(
         mpv.setOptionString("hwdec-codecs", "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1")
         mpv.setOptionString("ao", "audiotrack,opensles")
         mpv.setOptionString("audio-set-media-role", "yes")
+        if (preferredAudioLanguages.isNotEmpty()) {
+            mpv.setOptionString("alang", preferredAudioLanguages.joinToString(","))
+        }
         mpv.setOptionString("tls-verify", "yes")
         mpv.setOptionString("tls-ca-file", "${context.filesDir.path}/cacert.pem")
         mpv.setOptionString("input-default-bindings", "yes")

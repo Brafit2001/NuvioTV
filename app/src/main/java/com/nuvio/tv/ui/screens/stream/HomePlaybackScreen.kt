@@ -81,10 +81,31 @@ internal fun HomePlaybackScreen(
     var choices by remember { mutableStateOf(emptyList<MovieAudioChoice>()) }
     var finished by remember { mutableStateOf(false) }
     LaunchedEffect(state.allStreams, state.sourcesComplete) {
-        choices = viewModel.audioChoices(state.allStreams)
+        val next = viewModel.audioChoices(state.allStreams)
+        choices = next
         finished = state.sourcesComplete
+        if (next.isNotEmpty()) {
+            viewModel.prewarmMovieAudioChoices(next)
+        }
     }
-    MovieAudioPicker(state, choices, finished, onDetails, onBack, onManual) { selected = it }
+    MovieAudioPicker(
+        state = state,
+        choices = choices,
+        finished = finished,
+        onDetails = {
+            viewModel.clearPrewarmedStreams()
+            onDetails()
+        },
+        onBack = {
+            viewModel.clearPrewarmedStreams()
+            onBack()
+        },
+        onManual = {
+            viewModel.clearPrewarmedStreams()
+            onManual()
+        },
+        onFocusLanguage = viewModel::onAudioChoiceFocused
+    ) { selected = it }
 }
 
 @Composable
@@ -95,6 +116,7 @@ internal fun MovieAudioPicker(
     onDetails: () -> Unit,
     onBack: () -> Unit,
     onManual: () -> Unit,
+    onFocusLanguage: (String) -> Unit = {},
     onSelect: (String) -> Unit
 ) {
     val first = remember { FocusRequester() }
@@ -145,9 +167,10 @@ internal fun MovieAudioPicker(
                                     else -> "${choice.resolution}p"
                                 }
                                 AudioOption(
-                                    "${movieLanguageFlag(choice.language)}   ${languageCodeToName(choice.language)}",
-                                    Modifier.animateItem().let { if (index == 0) it.focusRequester(first) else it },
-                                    resolution
+                                    label = "${movieLanguageFlag(choice.language)}   ${languageCodeToName(choice.language)}",
+                                    modifier = Modifier.animateItem().let { if (index == 0) it.focusRequester(first) else it },
+                                    resolution = resolution,
+                                    onFocused = { onFocusLanguage(choice.language) }
                                 ) { onSelect(choice.language) }
                             }
                         }
@@ -203,12 +226,21 @@ private fun AudioChoicePlaceholders() {
 private const val PLACEHOLDER_ROWS = 3
 
 @Composable
-private fun AudioOption(label: String, modifier: Modifier, resolution: String = "", onClick: () -> Unit) {
+private fun AudioOption(
+    label: String,
+    modifier: Modifier,
+    resolution: String = "",
+    onFocused: (() -> Unit)? = null,
+    onClick: () -> Unit
+) {
     var focused by remember { mutableStateOf(false) }
     val color = if (focused) NuvioTheme.colors.OnSecondary else NuvioTheme.colors.TextPrimary
     Card(
         onClick = onClick,
-        modifier = modifier.onFocusChanged { focused = it.isFocused },
+        modifier = modifier.onFocusChanged {
+            focused = it.isFocused
+            if (it.isFocused) onFocused?.invoke()
+        },
         colors = CardDefaults.colors(
             containerColor = NuvioTheme.colors.BackgroundElevated,
             focusedContainerColor = NuvioTheme.colors.Secondary

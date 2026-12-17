@@ -2,6 +2,8 @@ package com.nuvio.tv.ui.screens.player
 
 import android.content.Intent
 import android.media.audiofx.AudioEffect
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
 import kotlinx.coroutines.flow.update
 
 internal fun PlayerRuntimeController.releasePlayer() {
@@ -10,6 +12,7 @@ internal fun PlayerRuntimeController.releasePlayer() {
 
 // A rebuild on the same stream passes keepTorrentStream: currentStreamUrl is then the torrent
 // engine's local url, which stops serving once the torrent stream is stopped.
+@OptIn(UnstableApi::class)
 internal fun PlayerRuntimeController.releasePlayer(
     flushPlaybackState: Boolean,
     keepTorrentStream: Boolean = false
@@ -50,6 +53,7 @@ internal fun PlayerRuntimeController.releasePlayer(
     isReleasingPlayer = true
     com.nuvio.tv.core.recommendations.TvRecommendationManager.isPlaybackActive.value = false
     if (flushPlaybackState) {
+        StartupStreamPrebuffer.cancelAll()
         if (!keepTorrentStream) stopTorrentStream()
         flushPlaybackSnapshotForSwitchOrExit()
     }
@@ -84,6 +88,8 @@ internal fun PlayerRuntimeController.releasePlayer(
     subtitleTimingRefreshJob = null
     playbackPreparationJob?.cancel()
     playbackPreparationJob = null
+    pendingAddonSubtitleFetchJob?.cancel()
+    pendingAddonSubtitleFetchJob = null
     traktMappingJob?.cancel()
     traktMappingJob = null
     delayMpvResumeSeekUntilVideoTrack = false
