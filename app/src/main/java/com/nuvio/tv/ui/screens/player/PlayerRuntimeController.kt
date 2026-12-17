@@ -730,6 +730,8 @@ class PlayerRuntimeController(
     internal var playbackPreparationJob: Job? = null
     internal var pendingAddonSubtitleFetchJob: Job? = null
     internal var hasTriggeredAddonSubtitleFetchForCurrentStream: Boolean = false
+    internal var deferredPostStartupJob: Job? = null
+    internal var hasStartedDeferredPostStartupWork: Boolean = false
     internal var traktMappingJob: Job? = null
     internal var hasSentCompletionScrobbleForCurrentItem: Boolean = false
 
@@ -783,22 +785,58 @@ class PlayerRuntimeController(
         // causing the resume seek to be silently lost when ExoPlayer's STATE_READY
         // fired before the DB read completed.
         observeSubtitleSettings()
+        val isPlainMovie = contentType.equals("movie", ignoreCase = true) &&
+            currentSeason == null &&
+            currentEpisode == null
         if (contentType.equals("cloud", ignoreCase = true)) {
             initializeCloudPlaybackSequence()
-        } else {
-            fetchMetaDetails(contentId, contentType)
         }
-        observeBlurUnwatchedEpisodes()
-        observeEpisodeOptionsOverlayStyle()
-        observeEpisodeWatchProgress()
-        observeTorrentSettings()
-        observeStreamBadgeSettings()
+        if (!isPlainMovie) {
+            observeBlurUnwatchedEpisodes()
+            observeEpisodeOptionsOverlayStyle()
+            observeEpisodeWatchProgress()
+        }
+        if (isTorrentStream) {
+            observeTorrentSettings()
+        }
         observeDeviceLocalAspectMode()
         observeDeviceLocalTransparentLetterbox()
         observeDeviceLocalTunneledSurfaceFill()
         observeDeviceLocalReleaseDecoderOnBackground()
         observePlayerStatsHud()
         observeStreamDelayTrackSelection()
+        scheduleDeferredPostStartupWork()
+    }
+
+    internal fun scheduleDeferredPostStartupWork() {
+        if (hasStartedDeferredPostStartupWork) return
+        deferredPostStartupJob?.cancel()
+        deferredPostStartupJob = scope.launch {
+            kotlinx.coroutines.delay(4_500L)
+            runDeferredPostStartupWorkNow()
+        }
+    }
+
+    internal fun triggerDeferredPostStartupWorkAfterFirstFrame() {
+        if (hasStartedDeferredPostStartupWork) return
+        deferredPostStartupJob?.cancel()
+        deferredPostStartupJob = scope.launch {
+            kotlinx.coroutines.delay(2_000L)
+            runDeferredPostStartupWorkNow()
+        }
+    }
+
+    private fun runDeferredPostStartupWorkNow() {
+        if (hasStartedDeferredPostStartupWork) return
+        hasStartedDeferredPostStartupWork = true
+        deferredPostStartupJob = null
+        if (!contentType.equals("cloud", ignoreCase = true)) {
+            fetchMetaDetails(contentId, contentType)
+        }
+        if (!isTorrentStream) {
+            observeTorrentSettings()
+        }
+        observeStreamBadgeSettings()
     }
 
     // The stream delay hint can be scoped to a language: re-apply it whenever the selected tracks change.
@@ -855,6 +893,8 @@ class PlayerRuntimeController(
         stopTorrentStream()
         torrentService.shutdown()
         startupLoadingReportJob?.cancel()
+        deferredPostStartupJob?.cancel()
+        deferredPostStartupJob = null
         vodTelemetryJob?.cancel()
         mediaSourceFactory.shutdown()
         sourceChipErrorDismissJob?.cancel()

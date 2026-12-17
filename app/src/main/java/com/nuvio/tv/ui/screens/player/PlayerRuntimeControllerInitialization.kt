@@ -101,6 +101,12 @@ private const val PLAYER_REBUILD_SETTLE_DELAY_MS = 120L
 private const val ADAPTIVE_QUALITY_INCREASE_MIN_DURATION_MS = 2_000
 private const val ADAPTIVE_INITIAL_BITRATE_ESTIMATE_BPS = 25_000_000L
 
+internal data class PreloadedPlayerStartupSettings(
+    val playerSettings: PlayerSettings,
+    val deviceAspectMode: AspectMode,
+    val tunneledSurfaceFill: Boolean
+)
+
 internal data class StartupSubtitlePreparation(
     val fetchedSubtitles: List<Subtitle>,
     val attachedSubtitles: List<Subtitle>,
@@ -169,7 +175,8 @@ internal fun PlayerRuntimeController.initializePlayer(
     headers: Map<String, String>,
     overrideInternalPlayerEngine: InternalPlayerEngine? = null,
     allowEngineFailover: Boolean = true,
-    startPaused: Boolean = false
+    startPaused: Boolean = false,
+    preloadedSettings: PreloadedPlayerStartupSettings? = null
 ) {
     if (url.isEmpty()) {
         _uiState.update { it.copy(error = context.getString(R.string.player_error_no_stream_url), showLoadingOverlay = false) }
@@ -220,11 +227,19 @@ internal fun PlayerRuntimeController.initializePlayer(
             currentBitrateAwareLoadControl = null
             configuredBackBufferMs = 0
 
-            val (playerSettings, deviceAspectMode, tunneledSurfaceFill) = coroutineScope {
-                val settingsDef = async { playerSettingsDataStore.playerSettings.first() }
-                val aspectDef = async { deviceLocalPlayerPreferences.aspectMode.first() }
-                val fillDef = async { deviceLocalPlayerPreferences.tunneledSurfaceFill.first() }
-                Triple(settingsDef.await(), aspectDef.await(), fillDef.await())
+            val (playerSettings, deviceAspectMode, tunneledSurfaceFill) = if (preloadedSettings != null) {
+                Triple(
+                    preloadedSettings.playerSettings,
+                    preloadedSettings.deviceAspectMode,
+                    preloadedSettings.tunneledSurfaceFill
+                )
+            } else {
+                coroutineScope {
+                    val settingsDef = async { playerSettingsDataStore.playerSettings.first() }
+                    val aspectDef = async { deviceLocalPlayerPreferences.aspectMode.first() }
+                    val fillDef = async { deviceLocalPlayerPreferences.tunneledSurfaceFill.first() }
+                    Triple(settingsDef.await(), aspectDef.await(), fillDef.await())
+                }
             }
             currentPlayerSettingsForReport = playerSettings
             rememberAudioDelayPerDeviceEnabled = playerSettings.rememberAudioDelayPerDevice
@@ -616,18 +631,24 @@ internal fun PlayerRuntimeController.initializePlayer(
                     allocator = allocator
                 ).also { currentBitrateAwareLoadControl = it }
             } else {
-                // Stock LoadControl: DefaultLoadControl configured with 1.5s back buffer so 1s rewind doesn't clear buffer.
+                // Stock LoadControl: bound Java-heap targetBufferBytes to device MemoryBudget so
+                // 4K streams don't flood 32-bit Android TV heaps with 140MB of 64KB arrays and
+                // trigger multi-second ART GC storms during the opening seconds of playback.
                 effectiveBackBufferDurationMs = 1_500
                 currentBitrateAwareLoadControl = null
+                val stockTargetBufferMb = MemoryBudget.budgetMb.coerceIn(36, 64)
+                val stockTargetBufferBytes = stockTargetBufferMb * 1024 * 1024
                 Log.i(
                     PlayerRuntimeController.TAG,
                     "BUFFER_GATE: engine=exo-stock master=off; DefaultLoadControl " +
-                            "(1.5s back buffer, no VOD cache) host=${url.safeHost()}"
+                            "(1.5s back buffer, targetMb=$stockTargetBufferMb, no VOD cache) host=${url.safeHost()}"
                 )
                 DefaultLoadControl.Builder()
+                    .setTargetBufferBytes(stockTargetBufferBytes)
+                    .setPrioritizeTimeOverSizeThresholds(false)
                     .setBufferDurationsMs(
-                        DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
-                        DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
+                        15_000,
+                        30_000,
                         NuvioExoPlayerPerformanceHelper.FAST_STARTUP_BUFFER_FOR_PLAYBACK_MS,
                         NuvioExoPlayerPerformanceHelper.FAST_REBUFFER_FOR_PLAYBACK_MS
                     )
@@ -698,12 +719,14 @@ internal fun PlayerRuntimeController.initializePlayer(
 
             if (!afrPreflightGate.isCurrent(afrPreflightToken)) return@launch
 
-            // ── Libass Setup (From 0.5.7-beta/Left) ──
+            // ── Libass Setup (lazy: only instantiate native libass/fontconfig if ASS/SSA is present) ──
+            // maybeAdjustLibassPipelineForTracks() automatically enables libass if onTracksChanged
+            // detects an ASS/SSA track, avoiding 150-900ms startup overhead on standard SRT/PGS movies.
             requestedUseLibassByUser = playerSettings.useLibass
             val useLibass = when {
                 !requestedUseLibassByUser -> false
                 libassPipelineOverrideForCurrentStream != null -> libassPipelineOverrideForCurrentStream == true
-                else -> true
+                else -> hasDetectedAssSsaTrackForCurrentStream
             }
             // The new libass module always uses the SurfaceView overlay pipeline.
             // The old AssRenderType conversion is no longer needed.
@@ -1375,8 +1398,12 @@ internal fun PlayerRuntimeController.initializePlayer(
                                     // Read here unless onRenderedFirstFrame() already did:
                                     // marking the frame rendered keeps it from reading later.
                                     if (!firstFrameAlreadyRendered) {
-                                        loadExoChapters()
+                                        triggerDeferredPostStartupWorkAfterFirstFrame()
                                         triggerDeferredAddonSubtitleFetchIfNeeded()
+                                        scope.launch {
+                                            delay(500L)
+                                            if (!isReleasingPlayer) loadExoChapters()
+                                        }
                                     }
                                 }
                                 is PlayerStartupPlaybackPolicy.ReadyAction.ColdStartPrime -> {
@@ -1534,8 +1561,12 @@ internal fun PlayerRuntimeController.initializePlayer(
 
                         if (isFirstFrame) {
                             currentDiagnostics = recordFirstFrameDiagnostics(this@apply, currentDiagnostics, playerSettings)
-                            loadExoChapters()
+                            triggerDeferredPostStartupWorkAfterFirstFrame()
                             triggerDeferredAddonSubtitleFetchIfNeeded()
+                            scope.launch {
+                                delay(500L)
+                                if (!isReleasingPlayer) loadExoChapters()
+                            }
                         }
                     }
 

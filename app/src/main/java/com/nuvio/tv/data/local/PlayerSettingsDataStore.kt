@@ -458,7 +458,7 @@ data class PlayerSettings(
         const val MIN_PARALLEL_CHUNK_SIZE_KB = 256
         const val MAX_PARALLEL_CHUNK_SIZE_KB = 128 * 1024
         const val DEFAULT_ENABLE_HTTP2 = false
-        const val DEFAULT_NUVIO_PERFORMANCE_MODE_ENABLED = false
+        const val DEFAULT_NUVIO_PERFORMANCE_MODE_ENABLED = true
     }
 }
 

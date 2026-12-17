@@ -28,9 +28,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,12 +66,18 @@ internal fun HomePlaybackScreen(
     onPlay: (StreamPlaybackInfo) -> Unit
 ) {
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
-    BackHandler(onBack = onBack)
-    if (selected != null || viewModel.homePlayback == "resume") {
-        LaunchedEffect(selected) {
-            val playback = viewModel.resolveHomePlayback(selected)
+    val coroutineScope = rememberCoroutineScope()
+    BackHandler {
+        viewModel.clearPrewarmedStreams()
+        onBack()
+    }
+    if (viewModel.homePlayback == "resume") {
+        LaunchedEffect(Unit) {
+            val playback = viewModel.resolveHomePlayback(null)
             if (playback == null) onManual() else onPlay(playback)
         }
+    }
+    if (selected != null || viewModel.homePlayback == "resume") {
         LoadingOverlay(
             visible = true, backdropUrl = state.backdrop ?: state.poster, logoUrl = state.logo,
             title = state.title, message = stringResource(R.string.player_loading_preparing),
@@ -105,7 +113,16 @@ internal fun HomePlaybackScreen(
             onManual()
         },
         onFocusLanguage = viewModel::onAudioChoiceFocused
-    ) { selected = it }
+    ) { language ->
+        if (selected != null) return@MovieAudioPicker
+        selected = language
+        // Start resolving immediately inside the click handler instead of waiting for a
+        // recomposition + LaunchedEffect frame hop.
+        coroutineScope.launch {
+            val playback = viewModel.resolveHomePlayback(language)
+            if (playback == null) onManual() else onPlay(playback)
+        }
+    }
 }
 
 @Composable

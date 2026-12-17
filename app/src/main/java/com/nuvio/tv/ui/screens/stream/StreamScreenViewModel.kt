@@ -123,6 +123,7 @@ class StreamScreenViewModel @Inject constructor(
     private val serverStreams: ServerStreams,
     private val serverPlayback: ServerPlayback,
     private val okHttpClient: okhttp3.OkHttpClient,
+    private val trailerPlayerPool: com.nuvio.tv.core.player.TrailerPlayerPool,
     party: com.nuvio.tv.core.party.PartyRepository,
     profileManager: com.nuvio.tv.core.profile.ProfileManager,
     savedStateHandle: SavedStateHandle
@@ -147,6 +148,8 @@ class StreamScreenViewModel @Inject constructor(
     private var cachedAudioChoices: Pair<List<Stream>, List<MovieAudioChoice>>? = null
     @Volatile
     private var launchedPlaybackUrl: String? = null
+    @Volatile
+    private var latestP2pEnabled: Boolean? = null
 
     private val embeddedStreamGroupName: String by lazy {
         context.getString(R.string.stream_embedded_group)
@@ -294,6 +297,9 @@ class StreamScreenViewModel @Inject constructor(
         focusPrewarmJob = null
         if (launchedPlaybackUrl == null) {
             StartupStreamPrebuffer.cancelAll()
+            if (homePlayback != null) {
+                trailerPlayerPool.reclaim()
+            }
         }
     }
 
@@ -336,6 +342,7 @@ class StreamScreenViewModel @Inject constructor(
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun prewarmPlayerRuntimeAsync() {
         viewModelScope.launch(Dispatchers.IO) {
+            runCatching { latestP2pEnabled = p2pEnabled.first() }
             runCatching { PlayerPlaybackNetworking.playbackHttpClient }
             runCatching {
                 val bridgeLoaded = DoviBridge.isLibraryLoaded
@@ -360,7 +367,7 @@ class StreamScreenViewModel @Inject constructor(
             trackPreferences.resumeAudio(playbackProfileId, videoId)
                 ?: contentId?.let { trackPreferences.load(it)?.audioLanguage?.let(::audioCode) }
         } else pick
-        val p2p = p2pEnabled.first()
+        val p2p = latestP2pEnabled ?: p2pEnabled.first().also { latestP2pEnabled = it }
         val sources = if (resume) {
             uiState.first { it.allStreams.isNotEmpty() || it.sourcesComplete }
             val state = withTimeoutOrNull(1_500) {
@@ -374,12 +381,16 @@ class StreamScreenViewModel @Inject constructor(
                 resumePlaybackSources(ready, previous, language, settings, title)
             }
         } else {
-            // The user already chose a language shown in the picker: use matching sources right
-            // away instead of blocking 1.5s for slower addons to finish.
-            val immediate = audioChoices(uiState.value.allStreams)
+            // The user already chose a language shown in the picker: prefer the already-computed
+            // choices list on the current thread to avoid an extra Dispatchers.Default + DataStore hop.
+            val immediate = latestAudioChoices
                 .firstOrNull { it.language == pick }
                 ?.streams
-                .orEmpty()
+                ?.takeIf { it.isNotEmpty() }
+                ?: audioChoices(uiState.value.allStreams)
+                    .firstOrNull { it.language == pick }
+                    ?.streams
+                    .orEmpty()
             if (immediate.isNotEmpty() || uiState.value.sourcesComplete) {
                 immediate
             } else {
@@ -478,6 +489,12 @@ class StreamScreenViewModel @Inject constructor(
                 .collectLatest { (message, progress) ->
                     externalPlaybackTracker.updateAutoNextOverlayStatus(message, progress)
                 }
+        }
+        if (homePlayback != null) {
+            // Yield the Home background trailer ExoPlayer & hardware decoder while the user is
+            // picking a language, so PlayerViewModel doesn't block the main thread releasing it
+            // right after the language is clicked.
+            trailerPlayerPool.yield()
         }
         if (manualSelection) {
             // Returning from a playback error: keep the user on stream selection.
@@ -606,7 +623,13 @@ class StreamScreenViewModel @Inject constructor(
         streamLoadJob = newScope.launch {
             streamLoadCompleted = false
             val playerSettings = playerSettingsDataStore.playerSettings.first()
-            if (manualSelection) {
+            if (homePlayback != null) {
+            // Yield the Home background trailer ExoPlayer & hardware decoder while the user is
+            // picking a language, so PlayerViewModel doesn't block the main thread releasing it
+            // right after the language is clicked.
+            trailerPlayerPool.yield()
+        }
+        if (manualSelection) {
                 directAutoPlayModeInitializedForSession = true
                 directAutoPlayFlowEnabledForSession = false
                 autoPlayHandledForSession = true
@@ -1833,6 +1856,9 @@ class StreamScreenViewModel @Inject constructor(
         focusPrewarmJob?.cancel()
         if (launchedPlaybackUrl == null) {
             StartupStreamPrebuffer.cancelAll()
+            if (homePlayback != null) {
+                trailerPlayerPool.reclaim()
+            }
         }
         externalOverlayHideJob?.cancel()
         streamLoadScope?.cancel()

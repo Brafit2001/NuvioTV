@@ -28,6 +28,11 @@ internal class StartupPrebufferDataSource(
 ) : DataSource, ByteBufferDataReader {
 
     private var activeEntry: StartupStreamPrebuffer.PrebufferEntry? = null
+    private var activeLiveStream: StartupStreamPrebuffer.LiveStreamHandle? = null
+    private var liveStreamEntryForFallback: StartupStreamPrebuffer.PrebufferEntry? = null
+    private var liveStreamBytesRead: Long = 0L
+    private var liveStreamReachedEof: Boolean = false
+    private var byteBufferScratch: ByteArray? = null
     private var upstreamOpenAttempted: Boolean = false
     private var upstreamActuallyOpened: Boolean = false
     private var openedSpec: DataSpec? = null
@@ -40,6 +45,7 @@ internal class StartupPrebufferDataSource(
     }
 
     override fun open(dataSpec: DataSpec): Long {
+        closeActiveLiveStream()
         if (upstreamOpenAttempted) {
             upstreamOpenAttempted = false
             upstreamActuallyOpened = false
@@ -99,14 +105,11 @@ internal class StartupPrebufferDataSource(
         }
 
         if (upstreamActuallyOpened) {
-            val read = upstream.read(buffer, offset, maxToRead)
-            if (read > 0) {
-                currentPosition += read
-                if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
-                    bytesRemaining -= read
-                }
-            }
-            return read
+            return readFromUpstream(buffer, offset, maxToRead)
+        }
+
+        activeLiveStream?.let { handle ->
+            return readFromLiveStreamOrFallback(handle, buffer, offset, maxToRead)
         }
 
         val entry = activeEntry ?: return C.RESULT_END_OF_INPUT
@@ -123,17 +126,20 @@ internal class StartupPrebufferDataSource(
             return C.RESULT_END_OF_INPUT
         }
 
-        // Crossed the prebuffered prefix boundary (or prewarm failed mid-stream): seamlessly
-        // continue from upstream at currentPosition using the resolved CDN URL.
-        transitionToUpstream(entry)
-        val upstreamRead = upstream.read(buffer, offset, maxToRead)
-        if (upstreamRead > 0) {
-            currentPosition += upstreamRead
-            if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
-                bytesRemaining -= upstreamRead
-            }
+        // Crossed the prebuffered prefix boundary: prefer zero-gap handoff to the already-open
+        // prewarm HTTP stream; fall back to upstream at currentPosition if unavailable.
+        val claimed = entry.claimLiveStream(currentPosition)
+        if (claimed != null) {
+            activeEntry = null
+            activeLiveStream = claimed
+            liveStreamEntryForFallback = entry
+            liveStreamBytesRead = 0L
+            liveStreamReachedEof = false
+            return readFromLiveStreamOrFallback(claimed, buffer, offset, maxToRead)
         }
-        return upstreamRead
+
+        transitionToUpstream(entry)
+        return readFromUpstream(buffer, offset, maxToRead)
     }
 
     override fun supportsByteBufferRead(): Boolean =
@@ -150,14 +156,11 @@ internal class StartupPrebufferDataSource(
         }
 
         if (upstreamActuallyOpened) {
-            val read = (upstream as ByteBufferDataReader).read(buffer, maxToRead)
-            if (read > 0) {
-                currentPosition += read
-                if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
-                    bytesRemaining -= read
-                }
-            }
-            return read
+            return readFromUpstreamByteBuffer(buffer, maxToRead)
+        }
+
+        activeLiveStream?.let { handle ->
+            return readFromLiveStreamByteBufferOrFallback(handle, buffer, maxToRead)
         }
 
         val entry = activeEntry ?: return C.RESULT_END_OF_INPUT
@@ -174,15 +177,18 @@ internal class StartupPrebufferDataSource(
             return C.RESULT_END_OF_INPUT
         }
 
-        transitionToUpstream(entry)
-        val upstreamRead = (upstream as ByteBufferDataReader).read(buffer, maxToRead)
-        if (upstreamRead > 0) {
-            currentPosition += upstreamRead
-            if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
-                bytesRemaining -= upstreamRead
-            }
+        val claimed = entry.claimLiveStream(currentPosition)
+        if (claimed != null) {
+            activeEntry = null
+            activeLiveStream = claimed
+            liveStreamEntryForFallback = entry
+            liveStreamBytesRead = 0L
+            liveStreamReachedEof = false
+            return readFromLiveStreamByteBufferOrFallback(claimed, buffer, maxToRead)
         }
-        return upstreamRead
+
+        transitionToUpstream(entry)
+        return readFromUpstreamByteBuffer(buffer, maxToRead)
     }
 
     override fun getUri(): Uri? = if (upstreamActuallyOpened) {
@@ -194,10 +200,11 @@ internal class StartupPrebufferDataSource(
     override fun getResponseHeaders(): Map<String, List<String>> = if (upstreamActuallyOpened) {
         upstream.responseHeaders
     } else {
-        activeEntry?.responseHeaders.orEmpty()
+        (activeEntry ?: liveStreamEntryForFallback)?.responseHeaders.orEmpty()
     }
 
     override fun close() {
+        closeActiveLiveStream()
         activeEntry = null
         openedSpec = null
         resolvedUriForSession = null
@@ -206,6 +213,127 @@ internal class StartupPrebufferDataSource(
             upstreamActuallyOpened = false
             upstream.close()
         }
+    }
+
+    private fun closeActiveLiveStream() {
+        val handle = activeLiveStream
+        activeLiveStream = null
+        val reachedEof = liveStreamReachedEof
+        liveStreamReachedEof = false
+        liveStreamBytesRead = 0L
+        liveStreamEntryForFallback = null
+        handle?.close(reachedEof = reachedEof)
+    }
+
+    private fun readFromUpstream(buffer: ByteArray, offset: Int, maxToRead: Int): Int {
+        val read = upstream.read(buffer, offset, maxToRead)
+        if (read > 0) {
+            currentPosition += read
+            if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
+                bytesRemaining -= read
+            }
+        }
+        return read
+    }
+
+    private fun readFromUpstreamByteBuffer(buffer: ByteBuffer, maxToRead: Int): Int {
+        val read = (upstream as ByteBufferDataReader).read(buffer, maxToRead)
+        if (read > 0) {
+            currentPosition += read
+            if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
+                bytesRemaining -= read
+            }
+        }
+        return read
+    }
+
+    private fun readFromLiveStreamOrFallback(
+        handle: StartupStreamPrebuffer.LiveStreamHandle,
+        buffer: ByteArray,
+        offset: Int,
+        maxToRead: Int
+    ): Int {
+        val read = try {
+            handle.stream.read(buffer, offset, maxToRead)
+        } catch (error: IOException) {
+            if (liveStreamBytesRead == 0L && error !is java.io.InterruptedIOException) {
+                val fallbackEntry = liveStreamEntryForFallback
+                closeActiveLiveStream()
+                if (fallbackEntry != null) {
+                    transitionToUpstream(fallbackEntry)
+                    return readFromUpstream(buffer, offset, maxToRead)
+                }
+            }
+            throw error
+        }
+        if (read == -1) {
+            val expectedTotal = liveStreamEntryForFallback?.totalLength ?: C.LENGTH_UNSET.toLong()
+            if (liveStreamBytesRead == 0L && expectedTotal > currentPosition) {
+                val fallbackEntry = liveStreamEntryForFallback
+                closeActiveLiveStream()
+                if (fallbackEntry != null) {
+                    transitionToUpstream(fallbackEntry)
+                    return readFromUpstream(buffer, offset, maxToRead)
+                }
+            }
+            liveStreamReachedEof = true
+            bytesRemaining = 0L
+            return C.RESULT_END_OF_INPUT
+        }
+        if (read > 0) {
+            liveStreamBytesRead += read
+            currentPosition += read
+            if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
+                bytesRemaining -= read
+            }
+        }
+        return read
+    }
+
+    private fun readFromLiveStreamByteBufferOrFallback(
+        handle: StartupStreamPrebuffer.LiveStreamHandle,
+        buffer: ByteBuffer,
+        maxToRead: Int
+    ): Int {
+        val scratch = byteBufferScratch ?: ByteArray(BYTE_BUFFER_SCRATCH_BYTES).also { byteBufferScratch = it }
+        val toRead = minOf(maxToRead, buffer.remaining(), scratch.size)
+        if (toRead <= 0) return 0
+        val read = try {
+            handle.stream.read(scratch, 0, toRead)
+        } catch (error: IOException) {
+            if (liveStreamBytesRead == 0L && error !is java.io.InterruptedIOException) {
+                val fallbackEntry = liveStreamEntryForFallback
+                closeActiveLiveStream()
+                if (fallbackEntry != null) {
+                    transitionToUpstream(fallbackEntry)
+                    return readFromUpstreamByteBuffer(buffer, maxToRead)
+                }
+            }
+            throw error
+        }
+        if (read == -1) {
+            val expectedTotal = liveStreamEntryForFallback?.totalLength ?: C.LENGTH_UNSET.toLong()
+            if (liveStreamBytesRead == 0L && expectedTotal > currentPosition) {
+                val fallbackEntry = liveStreamEntryForFallback
+                closeActiveLiveStream()
+                if (fallbackEntry != null) {
+                    transitionToUpstream(fallbackEntry)
+                    return readFromUpstreamByteBuffer(buffer, maxToRead)
+                }
+            }
+            liveStreamReachedEof = true
+            bytesRemaining = 0L
+            return C.RESULT_END_OF_INPUT
+        }
+        if (read > 0) {
+            buffer.put(scratch, 0, read)
+            liveStreamBytesRead += read
+            currentPosition += read
+            if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
+                bytesRemaining -= read
+            }
+        }
+        return read
     }
 
     private fun transitionToUpstream(entry: StartupStreamPrebuffer.PrebufferEntry) {
@@ -265,6 +393,7 @@ internal class StartupPrebufferDataSource(
 
     companion object {
         private const val HEADER_WAIT_TIMEOUT_MS = 1_500L
+        private const val BYTE_BUFFER_SCRATCH_BYTES = 64 * 1024
         private val RETRY_ORIGINAL_URL_HTTP_CODES = setOf(401, 403, 404, 410)
     }
 }

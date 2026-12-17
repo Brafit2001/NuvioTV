@@ -137,22 +137,23 @@ class StartupStreamPrebufferTest {
         val ds = StartupPrebufferDataSource(upstreamFactory.createDataSource())
 
         // 1. Read the full file sequentially: first 4096 bytes come from RAM, remaining 5904 bytes
-        // continue seamlessly from /cdn/movie.mkv WITHOUT hitting /addon/redirect a second time!
+        // continue directly from the already-open live prewarm HTTP stream with ZERO second HTTP
+        // request to either /addon/redirect or /cdn/movie.mkv!
         val fullRead = readAll(ds, DataSpec(Uri.parse(addonUrl)))
         assertArrayEquals(payload, fullRead)
         assertEquals(1, redirectHits.get())
-        assertEquals(2, cdnHits.get()) // 1 prewarm + 1 continuation from byte 4096
+        assertEquals(1, cdnHits.get()) // Single continuous HTTP stream from byte 0 to EOF!
 
         // 2. Simulate MKV Cues seek to end of file, then seek back to offset 100 (RAM hit!).
         val tailRead = readAll(ds, DataSpec.Builder().setUri(Uri.parse(addonUrl)).setPosition(8000).setLength(2000).build())
         assertArrayEquals(payload.copyOfRange(8000, 10000), tailRead)
         assertEquals(1, redirectHits.get())
-        assertEquals(3, cdnHits.get())
+        assertEquals(2, cdnHits.get())
 
         val ramReRead = readAll(ds, DataSpec.Builder().setUri(Uri.parse(addonUrl)).setPosition(100).setLength(500).build())
         assertArrayEquals(payload.copyOfRange(100, 600), ramReRead)
         assertEquals(1, redirectHits.get())
-        assertEquals(3, cdnHits.get()) // Zero additional HTTP calls for RAM re-read!
+        assertEquals(2, cdnHits.get()) // Zero additional HTTP calls for RAM re-read!
     }
 
     @Test

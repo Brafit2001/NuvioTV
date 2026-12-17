@@ -57,9 +57,10 @@ object NuvioExoPlayerPerformanceHelper {
     const val DEFAULT_NUVIO_TARGET_BUFFER_BYTES = DEFAULT_NUVIO_TARGET_BUFFER_MB * 1024 * 1024
     const val DEFAULT_NUVIO_MIN_BUFFER_MS = 15_000
     const val DEFAULT_NUVIO_MAX_BUFFER_MS = 45_000
-    // Fast initial start threshold: ~1s cushion prevents immediate post-start rebuffers on 4K
-    // streams over TV Wi-Fi while still starting much faster than stock 2.5s / 5s defaults.
-    const val FAST_STARTUP_BUFFER_FOR_PLAYBACK_MS = 1_000
+    // Fast initial start threshold: paired with StartupStreamPrebuffer's zero-gap live HTTP
+    // stream handoff, 750ms gets the first 4K frame on screen quickly while continuing to fill
+    // the buffer nonstop at full TCP throughput.
+    const val FAST_STARTUP_BUFFER_FOR_PLAYBACK_MS = 750
     const val FAST_REBUFFER_FOR_PLAYBACK_MS = 2_000
     // Native holds its buffers in the arena rather than the java heap, so it can afford a back
     // buffer that keeps a short seek back off the network.
@@ -68,6 +69,7 @@ object NuvioExoPlayerPerformanceHelper {
     // Parallel chunk fetching keeps more sockets alive than the old cap of 8, which was evicting
     // live chunk connections mid playback and forcing cold reopens.
     const val NUVIO_SHARED_POOL_MAX_IDLE = 32
+    private const val MAX_32BIT_NATIVE_BUFFER_MB = 128
     private const val BACK_BUFFER_TARGET_SHARE_NUM = 1L
     private const val BACK_BUFFER_TARGET_SHARE_DEN = 2L
 
@@ -285,8 +287,15 @@ object NuvioExoPlayerPerformanceHelper {
      */
     fun buildLoadControl(context: Context? = null, chunkOverheadMb: Int = 0): DefaultLoadControl {
         return if (enabled) {
-            val effectiveTargetBufferMb = (targetBufferSizeMb - chunkOverheadMb)
+            val is32BitDevice = android.os.Build.SUPPORTED_64_BIT_ABIS?.isEmpty() == true &&
+                android.os.Build.SUPPORTED_32_BIT_ABIS?.isNotEmpty() == true
+            val rawEffectiveBufferMb = (targetBufferSizeMb - chunkOverheadMb)
                 .coerceAtLeast(MemoryBudget.MIN_BUFFER_MB)
+            val effectiveTargetBufferMb = if (is32BitDevice) {
+                rawEffectiveBufferMb.coerceAtMost(MAX_32BIT_NATIVE_BUFFER_MB)
+            } else {
+                rawEffectiveBufferMb
+            }
             val targetBufferBytes = (effectiveTargetBufferMb.toLong() * 1024L * 1024L)
                 .coerceAtMost(Int.MAX_VALUE.toLong())
                 .toInt()

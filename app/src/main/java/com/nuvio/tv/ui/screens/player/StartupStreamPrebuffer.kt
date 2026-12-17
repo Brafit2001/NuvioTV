@@ -33,6 +33,24 @@ internal object StartupStreamPrebuffer {
     internal const val EXCEEDED_PREFIX = -2
     private const val READ_CHUNK_BYTES = 32 * 1024
     private const val ENTRY_TTL_NS = 45L * 1_000_000_000L
+    private const val LIVE_STREAM_IDLE_TIMEOUT_MS = 15_000L
+
+    internal class LiveStreamHandle(
+        private val call: Call,
+        private val response: okhttp3.Response,
+        val stream: java.io.InputStream,
+        val startOffset: Long
+    ) {
+        private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        fun close(reachedEof: Boolean) {
+            if (!closed.compareAndSet(false, true)) return
+            if (!reachedEof) {
+                runCatching { call.cancel() }
+            }
+            runCatching { response.close() }
+        }
+    }
 
     enum class Status {
         LOADING,
@@ -81,6 +99,8 @@ internal object StartupStreamPrebuffer {
         @Volatile var buffer: ByteArray? = null
         @Volatile var call: Call? = null
         @Volatile var job: Job? = null
+        @Volatile var liveStream: LiveStreamHandle? = null
+        @Volatile var liveStreamExpiryJob: Job? = null
 
         fun isExpired(nowNs: Long = System.nanoTime()): Boolean {
             val ttl = ttlNsOverride ?: ENTRY_TTL_NS
@@ -170,6 +190,29 @@ internal object StartupStreamPrebuffer {
             }
         }
 
+        fun claimLiveStream(expectedOffset: Long): LiveStreamHandle? {
+            val handle = synchronized(lock) {
+                val current = liveStream ?: return null
+                if (current.startOffset != expectedOffset) return null
+                liveStream = null
+                current
+            }
+            liveStreamExpiryJob?.cancel()
+            liveStreamExpiryJob = null
+            return handle
+        }
+
+        fun releaseIdleLiveStream() {
+            val handle = synchronized(lock) {
+                val current = liveStream
+                liveStream = null
+                current
+            }
+            liveStreamExpiryJob?.cancel()
+            liveStreamExpiryJob = null
+            handle?.close(reachedEof = false)
+        }
+
         fun invalidateResolvedUrl() {
             synchronized(lock) {
                 resolvedUrl = null
@@ -177,16 +220,27 @@ internal object StartupStreamPrebuffer {
         }
 
         fun cancel() {
+            val handle: LiveStreamHandle?
+            val shouldCancelCall: Boolean
             synchronized(lock) {
+                handle = liveStream
+                liveStream = null
                 if (status == Status.COMPLETE || status == Status.FAILED || status == Status.CANCELLED) {
-                    return
+                    shouldCancelCall = false
+                } else {
+                    status = Status.CANCELLED
+                    buffer = null
+                    shouldCancelCall = true
+                    lock.notifyAll()
                 }
-                status = Status.CANCELLED
-                buffer = null
-                lock.notifyAll()
             }
-            runCatching { call?.cancel() }
-            job?.cancel()
+            liveStreamExpiryJob?.cancel()
+            liveStreamExpiryJob = null
+            handle?.close(reachedEof = false)
+            if (shouldCancelCall) {
+                runCatching { call?.cancel() }
+                job?.cancel()
+            }
         }
     }
 
@@ -337,7 +391,9 @@ internal object StartupStreamPrebuffer {
         val maxBytes = entry.maxBytes
         val requestBuilder = Request.Builder()
             .url(entry.normalizedUrl)
-            .header("Range", "bytes=0-${maxBytes - 1}")
+            // Open-ended range lets StartupPrebufferDataSource take ownership of this exact live
+            // HTTP stream past the RAM prefix with zero second HTTP request / TTFB stall.
+            .header("Range", "bytes=0-")
             .header("Accept-Encoding", "identity")
         headers.forEach { (key, value) ->
             if (!key.equals("Range", ignoreCase = true) && !key.equals("Accept-Encoding", ignoreCase = true)) {
@@ -352,89 +408,118 @@ internal object StartupStreamPrebuffer {
         val call = client.newCall(requestBuilder.build())
         entry.call = call
 
+        var response: okhttp3.Response? = null
+        var transferredLiveStream = false
         try {
-            call.execute().use { response ->
+            response = call.execute()
+            val resp = response
+            if (entry.status == Status.CANCELLED) return
+            if (resp.code != 200 && resp.code != 206) {
+                failEntry(entry)
+                return
+            }
+            val finalUrl = resp.request.url.toString()
+            val contentType = resp.header("Content-Type")
+            if (!isSupportedMediaResponse(finalUrl, contentType)) {
+                failEntry(entry)
+                return
+            }
+
+            val parsedTotalLength: Long
+            val acceptsRanges: Boolean
+            if (resp.code == 206) {
+                val rangeHeader = resp.header("Content-Range")
+                val parsedRange = parseContentRangeStartZero(rangeHeader)
+                if (parsedRange == null) {
+                    failEntry(entry)
+                    return
+                }
+                parsedTotalLength = parsedRange
+                acceptsRanges = true
+            } else {
+                parsedTotalLength = resp.header("Content-Length")?.toLongOrNull()
+                    ?: C.LENGTH_UNSET.toLong()
+                acceptsRanges = resp.header("Accept-Ranges")
+                    ?.equals("bytes", ignoreCase = true) == true
+            }
+
+            val headersMap = resp.headers.toMultimap()
+            val allocated = ByteArray(maxBytes)
+
+            synchronized(entry.lock) {
                 if (entry.status == Status.CANCELLED) return
-                if (response.code != 200 && response.code != 206) {
-                    failEntry(entry)
-                    return
-                }
-                val finalUrl = response.request.url.toString()
-                val contentType = response.header("Content-Type")
-                if (!isSupportedMediaResponse(finalUrl, contentType)) {
-                    failEntry(entry)
-                    return
-                }
+                entry.resolvedUrl = finalUrl
+                entry.contentType = contentType
+                entry.totalLength = parsedTotalLength
+                entry.acceptsRanges = acceptsRanges
+                entry.responseHeaders = headersMap
+                entry.buffer = allocated
+                entry.status = Status.READY
+                entry.lock.notifyAll()
+            }
 
-                val parsedTotalLength: Long
-                val acceptsRanges: Boolean
-                if (response.code == 206) {
-                    val rangeHeader = response.header("Content-Range")
-                    val parsedRange = parseContentRangeStartZero(rangeHeader)
-                    if (parsedRange == null) {
-                        failEntry(entry)
-                        return
+            val bodyStream = resp.body.byteStream()
+
+            var totalRead = 0
+            var hitEof = false
+            while (totalRead < maxBytes) {
+                if (entry.status == Status.CANCELLED) {
+                    call.cancel()
+                    return
+                }
+                val toRead = minOf(READ_CHUNK_BYTES, maxBytes - totalRead)
+                val read = bodyStream.read(allocated, totalRead, toRead)
+                if (read == -1) {
+                    hitEof = true
+                    break
+                }
+                if (read > 0) {
+                    totalRead += read
+                    synchronized(entry.lock) {
+                        entry.bytesBuffered = totalRead
+                        entry.lock.notifyAll()
                     }
-                    parsedTotalLength = parsedRange
-                    acceptsRanges = true
-                } else {
-                    parsedTotalLength = response.header("Content-Length")?.toLongOrNull()
-                        ?: C.LENGTH_UNSET.toLong()
-                    acceptsRanges = response.header("Accept-Ranges")
-                        ?.equals("bytes", ignoreCase = true) == true
                 }
+            }
 
-                val headersMap = response.headers.toMultimap()
-                val allocated = ByteArray(maxBytes)
+            val hasMoreData = !hitEof &&
+                (parsedTotalLength == C.LENGTH_UNSET.toLong() || parsedTotalLength > totalRead.toLong())
 
-                synchronized(entry.lock) {
-                    if (entry.status == Status.CANCELLED) return
-                    entry.resolvedUrl = finalUrl
-                    entry.contentType = contentType
-                    entry.totalLength = parsedTotalLength
-                    entry.acceptsRanges = acceptsRanges
-                    entry.responseHeaders = headersMap
-                    entry.buffer = allocated
-                    entry.status = Status.READY
+            var parkedHandle: LiveStreamHandle? = null
+            synchronized(entry.lock) {
+                if (entry.status != Status.CANCELLED) {
+                    if (entry.totalLength == C.LENGTH_UNSET.toLong() && hitEof) {
+                        entry.totalLength = totalRead.toLong()
+                    }
+                    if (hasMoreData) {
+                        parkedHandle = LiveStreamHandle(
+                            call = call,
+                            response = resp,
+                            stream = bodyStream,
+                            startOffset = totalRead.toLong()
+                        )
+                        entry.liveStream = parkedHandle
+                        transferredLiveStream = true
+                    }
+                    entry.status = Status.COMPLETE
                     entry.lock.notifyAll()
                 }
+            }
 
-                val bodyStream = response.body.byteStream()
-
-                var totalRead = 0
-                while (totalRead < maxBytes) {
-                    if (entry.status == Status.CANCELLED) {
-                        call.cancel()
-                        return
-                    }
-                    val toRead = minOf(READ_CHUNK_BYTES, maxBytes - totalRead)
-                    val read = bodyStream.read(allocated, totalRead, toRead)
-                    if (read == -1) break
-                    if (read > 0) {
-                        totalRead += read
-                        synchronized(entry.lock) {
-                            entry.bytesBuffered = totalRead
-                            entry.lock.notifyAll()
+            if (parkedHandle != null) {
+                val handleToExpire = parkedHandle
+                entry.liveStreamExpiryJob = scope.launch {
+                    kotlinx.coroutines.delay(LIVE_STREAM_IDLE_TIMEOUT_MS)
+                    val expired = synchronized(entry.lock) {
+                        if (entry.liveStream === handleToExpire) {
+                            entry.liveStream = null
+                            true
+                        } else {
+                            false
                         }
                     }
-                }
-
-                // If server returned 200 OK for a huge file, abort the remaining body instead of
-                // draining gigabytes; for 206 responses we read the exact requested range so closing
-                // returns the warm TCP+TLS socket cleanly to the shared connection pool.
-                val reachedEof = response.code == 200 &&
-                    (parsedTotalLength < 0L || parsedTotalLength > maxBytes.toLong())
-                if (reachedEof) {
-                    call.cancel()
-                }
-
-                synchronized(entry.lock) {
-                    if (entry.status != Status.CANCELLED) {
-                        if (entry.totalLength == C.LENGTH_UNSET.toLong() && response.code == 200 && totalRead < maxBytes) {
-                            entry.totalLength = totalRead.toLong()
-                        }
-                        entry.status = Status.COMPLETE
-                        entry.lock.notifyAll()
+                    if (expired) {
+                        handleToExpire?.close(reachedEof = false)
                     }
                 }
             }
@@ -450,6 +535,13 @@ internal object StartupStreamPrebuffer {
             if (entry.status != Status.CANCELLED) {
                 Log.d(TAG, "Prewarm unexpected error: ${error.message}")
                 failEntry(entry)
+            }
+        } finally {
+            if (!transferredLiveStream) {
+                if (response != null) {
+                    runCatching { call.cancel() }
+                    runCatching { response.close() }
+                }
             }
         }
     }

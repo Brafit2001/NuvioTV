@@ -4,6 +4,7 @@ import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -65,8 +66,9 @@ internal fun PlayerRuntimeController.preparePlaybackBeforeStart(
             )
         }
 
-        // Parallelize independent DataStore/DB startup reads (single snapshot for track prefs) to minimize TTFF.
-        val startupPrefs = coroutineScope {
+        // Parallelize ALL independent DataStore/DB startup reads (track prefs, saved progress,
+        // player settings, and device-local display prefs) in a single round-trip to minimize TTFF.
+        val (startupPrefs, preloadedSettings) = coroutineScope {
             val prefsDef = async {
                 trackPreferenceDataStore.loadStartupSnapshot(
                     contentId = contentIdForPrefs,
@@ -74,13 +76,20 @@ internal fun PlayerRuntimeController.preparePlaybackBeforeStart(
                     loadTrackPreference = shouldLoadTrackPref
                 )
             }
+            val playerSettingsDef = async { playerSettingsDataStore.playerSettings.first() }
+            val aspectDef = async { deviceLocalPlayerPreferences.aspectMode.first() }
+            val fillDef = async { deviceLocalPlayerPreferences.tunneledSurfaceFill.first() }
             val progressDef = if (partyPositionMs == null && loadSavedProgress) {
                 async { loadSavedProgressSuspend(currentSeason, currentEpisode) }
             } else {
                 null
             }
             progressDef?.await()
-            prefsDef.await()
+            prefsDef.await() to PreloadedPlayerStartupSettings(
+                playerSettings = playerSettingsDef.await(),
+                deviceAspectMode = aspectDef.await(),
+                tunneledSurfaceFill = fillDef.await()
+            )
         }
         val loadedTrackPref = startupPrefs.trackPreference?.toTrackPreference()
         val savedDelayMs = startupPrefs.subtitleDelayMs
@@ -136,7 +145,11 @@ internal fun PlayerRuntimeController.preparePlaybackBeforeStart(
             phase = "initializing_player",
             message = context.getString(com.nuvio.tv.R.string.player_loading_building)
         )
-        initializePlayer(playbackUrl, playbackHeaders)
+        initializePlayer(
+            url = playbackUrl,
+            headers = playbackHeaders,
+            preloadedSettings = preloadedSettings
+        )
     }
 }
 

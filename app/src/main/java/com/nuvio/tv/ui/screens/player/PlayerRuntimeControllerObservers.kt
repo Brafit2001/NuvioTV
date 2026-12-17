@@ -123,29 +123,42 @@ internal suspend fun PlayerRuntimeController.fetchAddonSubtitlesNow(
 }
 
 private const val DEFERRED_ADDON_SUBTITLE_FALLBACK_MS = 4_000L
+private const val DEFERRED_ADDON_SUBTITLE_POST_FIRST_FRAME_DELAY_MS = 1_500L
 
 /**
  * Defers addon subtitle fetching (and its OpenSubtitlesHasher Range requests against the same
- * video CDN host) until the first frame renders, with a fallback timer so paused/slow streams
- * still receive subtitles.
+ * video CDN host) until after the first frame renders and initial 4K playback settles, with a
+ * fallback timer so paused/slow streams still receive subtitles.
  */
 internal fun PlayerRuntimeController.scheduleDeferredAddonSubtitleFetch() {
     pendingAddonSubtitleFetchJob?.cancel()
     if (hasTriggeredAddonSubtitleFetchForCurrentStream) return
     if (hasRenderedFirstFrame) {
-        triggerDeferredAddonSubtitleFetchIfNeeded()
+        triggerDeferredAddonSubtitleFetchIfNeeded(delayMs = DEFERRED_ADDON_SUBTITLE_POST_FIRST_FRAME_DELAY_MS)
         return
     }
     pendingAddonSubtitleFetchJob = scope.launch {
         delay(DEFERRED_ADDON_SUBTITLE_FALLBACK_MS)
-        triggerDeferredAddonSubtitleFetchIfNeeded()
+        triggerDeferredAddonSubtitleFetchIfNeeded(delayMs = 0L)
     }
 }
 
-internal fun PlayerRuntimeController.triggerDeferredAddonSubtitleFetchIfNeeded() {
+internal fun PlayerRuntimeController.triggerDeferredAddonSubtitleFetchIfNeeded(
+    delayMs: Long = DEFERRED_ADDON_SUBTITLE_POST_FIRST_FRAME_DELAY_MS
+) {
     if (hasTriggeredAddonSubtitleFetchForCurrentStream) return
-    hasTriggeredAddonSubtitleFetchForCurrentStream = true
     pendingAddonSubtitleFetchJob?.cancel()
+    if (delayMs > 0L) {
+        pendingAddonSubtitleFetchJob = scope.launch {
+            delay(delayMs)
+            if (hasTriggeredAddonSubtitleFetchForCurrentStream || isReleasingPlayer) return@launch
+            hasTriggeredAddonSubtitleFetchForCurrentStream = true
+            pendingAddonSubtitleFetchJob = null
+            fetchAddonSubtitles()
+        }
+        return
+    }
+    hasTriggeredAddonSubtitleFetchForCurrentStream = true
     pendingAddonSubtitleFetchJob = null
     fetchAddonSubtitles()
 }

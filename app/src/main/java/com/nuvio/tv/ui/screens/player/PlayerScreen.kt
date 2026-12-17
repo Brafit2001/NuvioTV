@@ -214,6 +214,14 @@ fun PlayerScreen(
     onOpenRecommendationDetails: (PostPlayRecommendation) -> Unit = {},
     onOpenPartyMedia: (PartyMedia) -> Unit = {}
 ) {
+    val initialHostActivity = LocalContext.current as? android.app.Activity
+    // Start DataStore/progress/ExoPlayer initialization immediately on first composition so it
+    // overlaps with composing the PlayerScreen tree instead of waiting for LaunchedEffect.
+    remember(viewModel, initialHostActivity) {
+        viewModel.attachHostActivity(initialHostActivity)
+        viewModel.startInitialPlaybackIfNeeded()
+        Unit
+    }
     val uiState by viewModel.uiState.collectAsState()
     val partyState by viewModel.party.state.collectAsState()
     val partyPlayback by viewModel.party.playback.collectAsState()
