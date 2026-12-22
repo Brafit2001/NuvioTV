@@ -26,6 +26,7 @@ import com.nuvio.tv.domain.repository.AddonRepository
 import java.time.LocalDate
 import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.MetaPreview
+import com.nuvio.tv.domain.model.isCatalogPlaceholderId
 import com.nuvio.tv.domain.model.PosterShape
 import com.nuvio.tv.domain.model.enabledAddons
 import com.nuvio.tv.domain.model.PLACEHOLDER_IMAGE_URL
@@ -457,9 +458,9 @@ class SearchViewModel @Inject constructor(
         val query = state.submittedQuery.trim().ifBlank { state.query.trim() }
         if (query.length < MIN_SEARCH_QUERY_LENGTH) return
         val hasRealResults = state.catalogRows.any { row ->
-            row.items.any { item -> !item.id.startsWith("__placeholder_") }
+            row.items.any { item -> !item.id.isCatalogPlaceholderId() }
         } || catalogsMap.values.any { row ->
-            row.items.any { item -> !item.id.startsWith("__placeholder_") }
+            row.items.any { item -> !item.id.isCatalogPlaceholderId() }
         }
         if (!hasRealResults) return
         viewModelScope.launch {
@@ -682,7 +683,7 @@ class SearchViewModel @Inject constructor(
             // is a single swap rather than results -> shimmer -> results on every letter.
             _uiState.update { state ->
                 val showingRealRows = state.catalogRows.any { row ->
-                    row.items.firstOrNull()?.id?.startsWith("__placeholder_") != true
+                    !row.items.firstOrNull()?.id.isCatalogPlaceholderId()
                 }
                 if (showingRealRows) state else state.copy(catalogRows = placeholderRows)
             }
@@ -875,13 +876,13 @@ class SearchViewModel @Inject constructor(
                 // Keep placeholder rows (shimmer) and rows with real items.
                 // Drop rows that came back empty from the API.
                 val isPlaceholder = row.isLoading &&
-                    row.items.firstOrNull()?.id?.startsWith("__placeholder_") == true
+                    row.items.firstOrNull()?.id.isCatalogPlaceholderId()
                 isPlaceholder || row.items.isNotEmpty()
             }
             val filteredRows = if (hideUnreleasedContent) {
                 val today = LocalDate.now()
                 orderedRows.map { row ->
-                    if (row.isLoading && row.items.firstOrNull()?.id?.startsWith("__placeholder_") == true) {
+                    if (row.isLoading && row.items.firstOrNull()?.id.isCatalogPlaceholderId()) {
                         row
                     } else {
                         row.filterReleasedItems(today)

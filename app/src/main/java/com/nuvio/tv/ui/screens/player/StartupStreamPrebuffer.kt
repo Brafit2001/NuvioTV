@@ -5,6 +5,8 @@ import androidx.annotation.VisibleForTesting
 import androidx.media3.common.C
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
+import com.nuvio.tv.data.local.InternalPlayerEngine
+import com.nuvio.tv.data.local.PlayerSettings
 import com.nuvio.tv.ui.screens.settings.MemoryBudget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -17,6 +19,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -107,23 +110,37 @@ internal object StartupStreamPrebuffer {
             return nowNs - createdAtNs > ttl
         }
 
-        fun awaitHeaders(timeoutMs: Long): Boolean {
-            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        // Once the player opens this URL with matching headers, the prebuffer is
+        // its connection. Respect the HTTP client's timeouts instead of issuing
+        // a second GET just as the first response is about to arrive.
+        fun awaitHeaders(timeoutMs: Long? = null): Boolean {
+            val deadlineNs = timeoutMs?.let { System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(it) }
             synchronized(lock) {
                 while (status == Status.LOADING) {
-                    val remainingNs = deadlineNs - System.nanoTime()
-                    if (remainingNs <= 0L) return false
-                    val waitMs = remainingNs / 1_000_000L
-                    val waitNanos = (remainingNs % 1_000_000L).toInt()
-                    try {
-                        lock.wait(waitMs, waitNanos)
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        return false
-                    }
+                    val remainingNs = deadlineNs?.let { it - System.nanoTime() }
+                    if (remainingNs != null && remainingNs <= 0L) return false
+                    waitForUpdate(remainingNs)
                 }
                 return status == Status.READY || status == Status.COMPLETE
             }
+        }
+
+        // Media3 interrupts its reader on seek or release. A cancelled read must
+        // never look like the end of the prefix and trigger an upstream request.
+        private fun waitForUpdate(timeoutNs: Long? = null) {
+            try {
+                if (timeoutNs == null) lock.wait() else TimeUnit.NANOSECONDS.timedWait(lock, timeoutNs)
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw InterruptedIOException("Playback load interrupted").apply { initCause(interrupted) }
+            }
+        }
+
+        /** Background consumers must never wait for the player or claim its live stream. */
+        fun copyPrefixIfReady(length: Int): ByteArray? = synchronized(lock) {
+            if (bytesBuffered >= length && (status == Status.READY || status == Status.COMPLETE)) {
+                buffer?.copyOf(length)
+            } else null
         }
 
         fun readAt(position: Long, dest: ByteArray, offset: Int, length: Int): Int {
@@ -132,14 +149,7 @@ internal object StartupStreamPrebuffer {
             synchronized(lock) {
                 while (posInt >= bytesBuffered) {
                     when (status) {
-                        Status.LOADING, Status.READY -> {
-                            try {
-                                lock.wait(100L)
-                            } catch (_: InterruptedException) {
-                                Thread.currentThread().interrupt()
-                                return EXCEEDED_PREFIX
-                            }
-                        }
+                        Status.LOADING, Status.READY -> waitForUpdate()
                         Status.COMPLETE -> {
                             val total = totalLength
                             return if (total >= 0L && position >= total) {
@@ -164,14 +174,7 @@ internal object StartupStreamPrebuffer {
             synchronized(lock) {
                 while (posInt >= bytesBuffered) {
                     when (status) {
-                        Status.LOADING, Status.READY -> {
-                            try {
-                                lock.wait(100L)
-                            } catch (_: InterruptedException) {
-                                Thread.currentThread().interrupt()
-                                return EXCEEDED_PREFIX
-                            }
-                        }
+                        Status.LOADING, Status.READY -> waitForUpdate()
                         Status.COMPLETE -> {
                             val total = totalLength
                             return if (total >= 0L && position >= total) {
@@ -244,7 +247,27 @@ internal object StartupStreamPrebuffer {
         }
     }
 
-    fun prewarm(url: String?, headers: Map<String, String> = emptyMap(), filename: String? = null) {
+    /** A manual choice can skip the audio picker entirely. Open the progressive request
+     * while ExoPlayer is being built, preserving user-selected caching and range loaders. */
+    fun prewarmDirectStart(
+        url: String,
+        headers: Map<String, String>,
+        filename: String?,
+        mimeType: String?,
+        settings: PlayerSettings
+    ) {
+        if (settings.internalPlayerEngine != InternalPlayerEngine.EXOPLAYER ||
+            settings.vodCacheEnabled || settings.useParallelConnections ||
+            mimeType?.startsWith("video/") != true
+        ) return
+        prewarm(url, headers, filename)
+    }
+
+    fun prewarm(
+        url: String?,
+        headers: Map<String, String> = emptyMap(),
+        filename: String? = null
+    ) {
         val rawUrl = url?.trim()?.takeIf { it.isNotBlank() } ?: return
         val normalized = PlayerMediaSourceFactory.normalizePlaybackRequest(rawUrl, headers)
         if (!isPrewarmEligible(normalized.url, filename)) return
@@ -387,8 +410,7 @@ internal object StartupStreamPrebuffer {
         }
     }
 
-    private fun fetchPrefix(entry: PrebufferEntry, headers: Map<String, String>) {
-        val maxBytes = entry.maxBytes
+    private fun createCall(entry: PrebufferEntry, headers: Map<String, String>): Call {
         val requestBuilder = Request.Builder()
             .url(entry.normalizedUrl)
             // Open-ended range lets StartupPrebufferDataSource take ownership of this exact live
@@ -404,13 +426,18 @@ internal object StartupStreamPrebuffer {
             requestBuilder.header("User-Agent", PlayerMediaSourceFactory.DEFAULT_USER_AGENT)
         }
 
-        val client = clientProvider(headers)
-        val call = client.newCall(requestBuilder.build())
-        entry.call = call
+        return clientProvider(headers).newCall(requestBuilder.build())
+    }
 
+    private fun fetchPrefix(entry: PrebufferEntry, headers: Map<String, String>) {
+        val maxBytes = entry.maxBytes
         var response: okhttp3.Response? = null
         var transferredLiveStream = false
         try {
+            // Invalid provider headers can fail during request creation, before execute().
+            val call = createCall(entry, headers)
+            entry.call = call
+            if (entry.status == Status.CANCELLED) return
             response = call.execute()
             val resp = response
             if (entry.status == Status.CANCELLED) return
@@ -475,9 +502,13 @@ internal object StartupStreamPrebuffer {
                 }
                 if (read > 0) {
                     totalRead += read
-                    synchronized(entry.lock) {
-                        entry.bytesBuffered = totalRead
-                        entry.lock.notifyAll()
+                    // A reader crossing the prefix must be able to claim the open response.
+                    // Publish the last bytes together with liveStream below.
+                    if (totalRead < maxBytes) {
+                        synchronized(entry.lock) {
+                            entry.bytesBuffered = totalRead
+                            entry.lock.notifyAll()
+                        }
                     }
                 }
             }
@@ -501,6 +532,7 @@ internal object StartupStreamPrebuffer {
                         entry.liveStream = parkedHandle
                         transferredLiveStream = true
                     }
+                    entry.bytesBuffered = totalRead
                     entry.status = Status.COMPLETE
                     entry.lock.notifyAll()
                 }
@@ -539,7 +571,7 @@ internal object StartupStreamPrebuffer {
         } finally {
             if (!transferredLiveStream) {
                 if (response != null) {
-                    runCatching { call.cancel() }
+                    runCatching { entry.call?.cancel() }
                     runCatching { response.close() }
                 }
             }

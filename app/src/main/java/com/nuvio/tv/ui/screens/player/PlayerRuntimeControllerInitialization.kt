@@ -136,25 +136,6 @@ private suspend fun PlayerRuntimeController.resolveCurrentStreamMimeType(
     )
 }
 
-private fun PlayerRuntimeController.disposeExoPlayerBeforeRebuild(): Boolean {
-    val hadExistingPlayer = _exoPlayer != null
-    notifyAudioSessionUpdate(false)
-    releaseMediaSession()
-    _exoPlayer?.let { player ->
-        runCatching { player.playWhenReady = false }
-        runCatching { player.pause() }
-        runCatching { player.stop() }
-        runCatching { player.clearMediaItems() }
-        runCatching { player.clearVideoSurface() }
-        // Release native libass resources (renderer, tracks, fonts) before the player.
-        runCatching { player.releaseAssHandlerCompat() }
-        runCatching { player.release() }
-    }
-    _exoPlayer = null
-    playbackSpeedAwareAudioSink = null
-    return hadExistingPlayer
-}
-
 /**
  * Starts the current stream again, as a retry or a rebuild of the same playback, in the engine it
  * plays in: an engine chosen in the player, by hand or by a startup failover, holds until the
@@ -613,8 +594,6 @@ internal fun PlayerRuntimeController.initializePlayer(
                     64,
                     playerSettings.nuvioPerformanceModeEnabled
                 )
-                // Both engines report through the same sampler, so whichever built last owns it.
-                NuvioExoPlayerPerformanceHelper.liveAllocator = allocator
                 BitrateAwareLoadControl(
                     minBufferMs = bufferSettings.minBufferMs,
                     maxBufferMs = bufferSettings.maxBufferMs,
@@ -655,8 +634,6 @@ internal fun PlayerRuntimeController.initializePlayer(
                     .setBackBuffer(1_500, /* retainBackBufferFromKeyframe = */ true)
                     .build()
             }
-            _loadControl = loadControl
-
             // The cache wraps whichever upstream data source it is given, so it does not depend on
             // either buffer engine. The low-RAM plus confirmed DV7 case is handled dynamically at
             // first frame, since the stream content is not known here.
@@ -1088,7 +1065,10 @@ internal fun PlayerRuntimeController.initializePlayer(
                     .build()
             }
 
-            val hadExistingPlayer = disposeExoPlayerBeforeRebuild()
+            val hadExistingPlayer = _exoPlayer != null
+            notifyAudioSessionUpdate(false)
+            releaseMediaSession()
+            disposeExoPlayer()
             if (hadExistingPlayer) {
                 delay(PLAYER_REBUILD_SETTLE_DELAY_MS)
             }
@@ -1126,6 +1106,11 @@ internal fun PlayerRuntimeController.initializePlayer(
                 buildDefaultPlayer()
             }
             _loadControl = loadControl
+            // Publish the allocator only after its player exists. Preparation can be cancelled.
+            if (playerSettings.nuvioPerformanceModeEnabled || playerSettings.bufferEngineEnabled) {
+                NuvioExoPlayerPerformanceHelper.liveAllocator =
+                    loadControl.allocator as? androidx.media3.exoplayer.upstream.DefaultAllocator
+            }
             activePlayerUsesLibass = useLibass
             libassPipelineSwitchInFlight = false
 
@@ -1165,9 +1150,6 @@ internal fun PlayerRuntimeController.initializePlayer(
 
                 if (playerSettings.skipSilence) skipSilenceEnabled = true
                 setHandleAudioBecomingNoisy(true)
-
-                runCatching { installExoMediaSession(this) }
-                    .onFailure { it.printStackTrace() }
 
                 applyAudioAmplification(_uiState.value.audioAmplificationDb)
                 applyCenterMixLevel(_uiState.value.centerMixLevelDb)
@@ -1224,6 +1206,11 @@ internal fun PlayerRuntimeController.initializePlayer(
                 playWhenReady = false
                 prepare()
                 armMovieAudioPrepareTimeout()
+
+                // Start loading the source before registering system controls. The initial
+                // MediaItem already carries its metadata, so controls can read it immediately.
+                runCatching { installExoMediaSession(this) }
+                    .onFailure { it.printStackTrace() }
 
                 addListener(object : Player.Listener {
                     override fun onPositionDiscontinuity(

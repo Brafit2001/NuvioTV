@@ -25,7 +25,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -281,7 +280,6 @@ private fun Flow<ContinueWatchingSettingsSnapshot>.holdWhilePlayerOpen(): Flow<C
         .filterNotNull()
         .distinctUntilChanged { old, new -> old === new }
 
-@OptIn(kotlinx.coroutines.FlowPreview::class)
 internal fun HomeViewModel.loadContinueWatchingPipeline() {
     cwPipelineJob?.cancel()
     cwPipelineJob = viewModelScope.launch {
@@ -323,7 +321,7 @@ internal fun HomeViewModel.loadContinueWatchingPipeline() {
                 watchedItemsVersion = watchedItemsSize,
                 hasLoadedRemoteProgress = hasLoadedRemoteProgress
             )
-        }.debounce(CW_PROGRESS_DEBOUNCE_MS).holdWhilePlayerOpen().collectLatest { snapshot ->
+        }.debounceUpdates(CW_PROGRESS_DEBOUNCE_MS).holdWhilePlayerOpen().collectLatest { snapshot ->
             withContext(Dispatchers.Default) {
             val debug = CwDebugSession()
             val pipelineProfileId = profileManager.activeProfileId.value
@@ -1139,7 +1137,8 @@ internal fun HomeViewModel.loadContinueWatchingPipeline() {
                 )
                 // Signal that the first CW cycle completed (items or confirmed empty).
                 if (!_initialCwResolved.value) {
-                    val hasRealData = normalItems.isNotEmpty() || !useTrackingProvider || items.isNotEmpty()
+                    val hasRealData = normalItems.isNotEmpty() || !useTrackingProvider ||
+                        items.isNotEmpty() || snapshot.hasLoadedRemoteProgress
                     if (hasRealData) {
                         _initialCwResolved.value = true
                     }

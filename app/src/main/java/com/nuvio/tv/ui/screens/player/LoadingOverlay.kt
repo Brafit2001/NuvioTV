@@ -4,7 +4,6 @@ import com.nuvio.tv.ui.theme.NuvioMotion
 
 import com.nuvio.tv.ui.theme.NuvioTheme
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -13,8 +12,6 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,7 +41,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
-import coil3.request.crossfade
 import androidx.compose.ui.platform.LocalContext
 import com.nuvio.tv.ui.components.LoadingIndicator
 import androidx.compose.ui.res.stringResource
@@ -62,21 +58,12 @@ fun LoadingOverlay(
     progress: Float? = null,
     modifier: Modifier = Modifier
 ) {
-    var logoLoadFailed by remember(logoUrl) { mutableStateOf(false) }
-    val showLogo = !logoUrl.isNullOrBlank() && !logoLoadFailed
-
-    AnimatedVisibility(
-        visible = visible,
-        enter = fadeIn(animationSpec = tween(180)),
-        exit = fadeOut(animationSpec = tween(80)),
-        modifier = modifier
-    ) {
+    // Drop the whole layer on the first frame, even if a fast start would
+    // still be animating its entrance.
+    if (visible) {
         val context = LocalContext.current
-        val logoAlpha by animateFloatAsState(
-            targetValue = 1f,
-            animationSpec = tween(durationMillis = 700, delayMillis = 400, easing = LinearEasing),
-            label = "loadingLogoAlpha"
-        )
+        var logoLoadFailed by remember(logoUrl) { mutableStateOf(false) }
+        val showLogo = !logoUrl.isNullOrBlank() && !logoLoadFailed
         val infiniteTransition = rememberInfiniteTransition(label = "loadingLogoPulse")
         val logoScale by infiniteTransition.animateFloat(
             initialValue = 1f,
@@ -91,7 +78,6 @@ fun LoadingOverlay(
             backdropUrl?.takeIf { it.isNotBlank() }?.let { url ->
                 ImageRequest.Builder(context)
                     .data(url)
-                    .crossfade(true)
                     .build()
             }
         }
@@ -99,7 +85,6 @@ fun LoadingOverlay(
             logoUrl?.takeIf { it.isNotBlank() }?.let { url ->
                 ImageRequest.Builder(context)
                     .data(url)
-                    .crossfade(true)
                     .build()
             }
         }
@@ -114,11 +99,7 @@ fun LoadingOverlay(
             )
         }
 
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black)
-        ) {
+        Box(modifier = modifier.fillMaxSize().background(Color.Black)) {
             if (backdropRequest != null) {
                 AsyncImage(
                     model = backdropRequest,
@@ -130,13 +111,7 @@ fun LoadingOverlay(
             }
 
             Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(overlayBrush)
-            )
-
-            Box(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().background(overlayBrush),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
@@ -147,9 +122,7 @@ fun LoadingOverlay(
                         val targetFill = (progress ?: 0f).coerceIn(0f, 1f)
                         val animatedFill by animateFloatAsState(
                             targetValue = targetFill,
-                            // When completing (target ≈ 1.0), animate faster so the
-                            // fill finishes before the overlay's 200ms fade-out;
-                            // otherwise use the smoother 400ms tween for buffering.
+                            // Keep the final progress update shorter than the buffering animation.
                             animationSpec = tween(
                                 durationMillis = if (targetFill >= 0.999f) 160 else 400,
                                 easing = LinearEasing
@@ -163,7 +136,7 @@ fun LoadingOverlay(
                         ) {
                             // Base layer: semi-transparent logo (always visible).
                             // When the fill effect is active we hold a steady low
-                            // alpha; otherwise fall back to the original fade+pulse.
+                            // alpha. Otherwise pulse the logo at full opacity.
                             AsyncImage(
                                 model = logoRequest,
                                 contentDescription = stringResource(R.string.cd_loading_logo),
@@ -171,7 +144,7 @@ fun LoadingOverlay(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .graphicsLayer {
-                                        alpha = if (isLogoFillActive) 0.25f else logoAlpha
+                                        alpha = if (isLogoFillActive) 0.25f else 1f
                                         if (!isLogoFillActive) {
                                             scaleX = logoScale
                                             scaleY = logoScale
@@ -210,7 +183,6 @@ fun LoadingOverlay(
                             modifier = Modifier
                                 .padding(horizontal = NuvioTheme.spacing.xl)
                                 .graphicsLayer {
-                                    alpha = logoAlpha
                                     scaleX = logoScale
                                     scaleY = logoScale
                                 }

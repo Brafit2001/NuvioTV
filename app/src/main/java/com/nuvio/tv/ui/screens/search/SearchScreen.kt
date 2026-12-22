@@ -109,6 +109,7 @@ import com.nuvio.tv.ui.components.LoadingIndicator
 import com.nuvio.tv.ui.components.PosterCardDefaults
 import com.nuvio.tv.ui.components.PosterCardStyle
 import com.nuvio.tv.domain.model.DiscoverLocation
+import com.nuvio.tv.domain.model.isCatalogPlaceholderId
 import com.nuvio.tv.domain.model.stableKey
 import android.view.inputmethod.CompletionInfo
 import android.view.inputmethod.InputMethodManager
@@ -800,7 +801,7 @@ fun SearchScreen(
                         ) { index, catalogRow ->
                             val catalogKey = catalogRow.stableKey()
                             val isPlaceholder = catalogRow.isLoading &&
-                                catalogRow.items.firstOrNull()?.id?.startsWith("__placeholder_") == true
+                                catalogRow.items.firstOrNull()?.id.isCatalogPlaceholderId()
                             val hasEnoughForSeeAll = !isPlaceholder && catalogRow.items.size >= 15
 
                             val listState = searchRowStates.getOrPut(catalogKey) {

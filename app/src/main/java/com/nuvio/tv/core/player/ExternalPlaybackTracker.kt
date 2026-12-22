@@ -184,17 +184,19 @@ internal fun resolveExternalNextEpisodeSnapshot(
 @Singleton
 class ExternalPlaybackTracker @Inject constructor(
     @ApplicationContext private val appContext: Context,
-    private val watchProgressRepository: WatchProgressRepository,
-    private val trackingScrobbleCoordinator: TrackingScrobbleCoordinator,
-    private val metaRepository: MetaRepository,
-    private val episodeShufflePlayback: EpisodeShufflePlayback,
+    // The launcher and return overlay must be ready in Activity.onStart, even on a
+    // cold launch. Only resolve playback services when there is a session to handle.
+    private val watchProgressRepository: dagger.Lazy<WatchProgressRepository>,
+    private val trackingScrobbleCoordinator: dagger.Lazy<TrackingScrobbleCoordinator>,
+    private val metaRepository: dagger.Lazy<MetaRepository>,
+    private val episodeShufflePlayback: dagger.Lazy<EpisodeShufflePlayback>,
     private val playerSettingsDataStore: PlayerSettingsDataStore,
-    private val skipIntroRepository: SkipIntroRepository,
-    private val cloudLibraryRepository: CloudLibraryRepository,
-    private val cloudPlaybackProgressStore: CloudLibraryPlaybackProgressStore,
-    private val cloudPlaybackSessionStore: CloudLibraryPlaybackSessionStore,
+    private val skipIntroRepository: dagger.Lazy<SkipIntroRepository>,
+    private val cloudLibraryRepository: dagger.Lazy<CloudLibraryRepository>,
+    private val cloudPlaybackProgressStore: dagger.Lazy<CloudLibraryPlaybackProgressStore>,
+    private val cloudPlaybackSessionStore: dagger.Lazy<CloudLibraryPlaybackSessionStore>,
     private val profileManager: com.nuvio.tv.core.profile.ProfileManager,
-    private val torrentService: TorrentService
+    private val torrentService: dagger.Lazy<TorrentService>
 ) {
     companion object {
         private const val TAG = "ExtPlaybackTracker"
@@ -483,27 +485,27 @@ class ExternalPlaybackTracker @Inject constructor(
         val intervals = withTimeoutOrNull(SKIP_RESOLVE_TIMEOUT_MS) {
             when {
                 metadata.contentType.equals("movie", ignoreCase = true) ->
-                    skipIntroRepository.getMovieSkipIntervals(metadata.contentId, effectiveId)
+                    skipIntroRepository.get().getMovieSkipIntervals(metadata.contentId, effectiveId)
                 effectiveId.startsWith("mal:") -> {
                     val parts = effectiveId.split(":")
                     val malId = parts.getOrNull(1) ?: return@withTimeoutOrNull null
                     val ep = parts.getOrNull(2)?.toIntOrNull() ?: metadata.episode ?: return@withTimeoutOrNull null
                     val imdb = metadata.contentId.takeIf { it.startsWith("tt") }
-                    skipIntroRepository.getSkipIntervalsForMal(malId, ep, imdbId = imdb, imdbSeason = metadata.season, imdbEpisode = metadata.episode)
+                    skipIntroRepository.get().getSkipIntervalsForMal(malId, ep, imdbId = imdb, imdbSeason = metadata.season, imdbEpisode = metadata.episode)
                 }
                 effectiveId.startsWith("kitsu:") -> {
                     val parts = effectiveId.split(":")
                     val kitsuId = parts.getOrNull(1) ?: return@withTimeoutOrNull null
                     val ep = parts.getOrNull(2)?.toIntOrNull() ?: metadata.episode ?: return@withTimeoutOrNull null
                     val imdb = metadata.contentId.takeIf { it.startsWith("tt") }
-                    skipIntroRepository.getSkipIntervalsForKitsu(kitsuId, ep, imdbId = imdb, imdbSeason = metadata.season, imdbEpisode = metadata.episode)
+                    skipIntroRepository.get().getSkipIntervalsForKitsu(kitsuId, ep, imdbId = imdb, imdbSeason = metadata.season, imdbEpisode = metadata.episode)
                 }
                 else -> {
                     val imdbId = effectiveId.split(":").firstOrNull()?.takeIf { it.startsWith("tt") }
                         ?: return@withTimeoutOrNull null
                     val s = metadata.season ?: return@withTimeoutOrNull null
                     val e = metadata.episode ?: return@withTimeoutOrNull null
-                    skipIntroRepository.getSkipIntervals(imdbId, s, e)
+                    skipIntroRepository.get().getSkipIntervals(imdbId, s, e)
                 }
             }
         }
@@ -727,21 +729,21 @@ class ExternalPlaybackTracker @Inject constructor(
 
     private suspend fun currentSavedProgress(metadata: ExternalPlaybackMetadata): WatchProgress? {
         val flow = if (metadata.season != null && metadata.episode != null) {
-            watchProgressRepository.getEpisodeProgress(
+            watchProgressRepository.get().getEpisodeProgress(
                 metadata.contentId,
                 metadata.season,
                 metadata.episode,
                 metadata.profileId
             )
         } else {
-            watchProgressRepository.getProgress(metadata.contentId, metadata.profileId)
+            watchProgressRepository.get().getProgress(metadata.contentId, metadata.profileId)
         }
         return flow.firstOrNull()
     }
 
     private suspend fun fetchRuntimeMsFromMeta(metadata: ExternalPlaybackMetadata): Long {
         val fetched = withTimeoutOrNull(META_FETCH_TIMEOUT_MS) {
-            metaRepository
+            metaRepository.get()
                 .getMetaFromAllAddons(type = metadata.contentType, id = metadata.contentId)
                 .first { it !is NetworkResult.Loading }
         }
@@ -916,7 +918,7 @@ class ExternalPlaybackTracker @Inject constructor(
         preferredVideoId: String? = null
     ): ExternalNextEpisodeSnapshot {
         loadedNextEpisodeMeta = metadata to videos
-        return episodeShufflePlayback.externalSnapshot(metadata, videos, preferredVideoId)
+        return episodeShufflePlayback.get().externalSnapshot(metadata, videos, preferredVideoId)
     }
 
     private suspend fun resolveNextEpisodeSnapshot(
@@ -924,11 +926,11 @@ class ExternalPlaybackTracker @Inject constructor(
         preferredVideoId: String? = null
     ): ExternalNextEpisodeSnapshot {
         val loaded = loadedNextEpisodeMeta?.takeIf { it.first == metadata }?.second
-        if (loaded != null && episodeShufflePlayback.isEnabled(metadata)) {
+        if (loaded != null && episodeShufflePlayback.get().isEnabled(metadata)) {
             return resolveNextEpisodeSnapshot(metadata, loaded, preferredVideoId)
         }
         val result = withTimeoutOrNull(META_FETCH_TIMEOUT_MS) {
-            metaRepository
+            metaRepository.get()
                 .getMetaFromAllAddons(type = metadata.contentType, id = metadata.contentId)
                 .first { it !is NetworkResult.Loading }
         }
@@ -1008,7 +1010,7 @@ class ExternalPlaybackTracker @Inject constructor(
                     if (prefetchJob.isActive) prefetchJob.cancel()
                 }
             }
-            if (nextEpisodeSnapshot.shufflePlayback || episodeShufflePlayback.isEnabled(metadata)) {
+            if (nextEpisodeSnapshot.shufflePlayback || episodeShufflePlayback.get().isEnabled(metadata)) {
                 val loaded = loadedNextEpisodeMeta?.takeIf { it.first == metadata }?.second
                 nextEpisodeSnapshot = if (loaded != null) {
                     resolveNextEpisodeSnapshot(metadata, loaded, nextEpisodeSnapshot.nextVideoId)
@@ -1096,7 +1098,7 @@ class ExternalPlaybackTracker @Inject constructor(
         metadata: ExternalPlaybackMetadata,
         sessionToken: String
     ) {
-        val playbackContext = cloudPlaybackSessionStore.load(sessionToken)
+        val playbackContext = cloudPlaybackSessionStore.get().load(sessionToken)
         val nextFile = playbackContext?.nextFile
         if (playbackContext == null || nextFile == null || autoNextCancelled || autoNextChainAborted) {
             _autoNextOverlay.value = null
@@ -1118,7 +1120,7 @@ class ExternalPlaybackTracker @Inject constructor(
             }
 
             val result = withTimeoutOrNull(AUTO_NEXT_OVERLAY_TIMEOUT_MS) {
-                cloudLibraryRepository.resolvePlayback(playbackContext.item, nextFile)
+                cloudLibraryRepository.get().resolvePlayback(playbackContext.item, nextFile)
             }
             if (result !is CloudLibraryPlaybackResult.Success) {
                 Log.d(AUTO_NEXT_TAG, "Cloud auto-next could not resolve ${nextFile.stableKey}")
@@ -1142,7 +1144,7 @@ class ExternalPlaybackTracker @Inject constructor(
 
             lastAutoNextEmitMs = System.currentTimeMillis()
             autoNextNavigationPending = true
-            cloudPlaybackSessionStore.update(sessionToken, nextContext)
+            cloudPlaybackSessionStore.get().update(sessionToken, nextContext)
             val launched = launchPlayer(
                 metadata = nextMetadata,
                 url = result.url,
@@ -1153,7 +1155,7 @@ class ExternalPlaybackTracker @Inject constructor(
                 context = appContext
             )
             if (!launched) {
-                cloudPlaybackSessionStore.update(sessionToken, playbackContext)
+                cloudPlaybackSessionStore.get().update(sessionToken, playbackContext)
                 autoNextNavigationPending = false
                 _autoNextOverlay.value = null
             }
@@ -1302,7 +1304,7 @@ class ExternalPlaybackTracker @Inject constructor(
     ) {
         if (metadata.contentType.equals("cloud", ignoreCase = true)) {
             val sessionToken = pendingCloudSessionToken ?: loadPersistedCloudSessionToken()
-            val nextFile = cloudPlaybackSessionStore.load(sessionToken)?.nextFile
+            val nextFile = cloudPlaybackSessionStore.get().load(sessionToken)?.nextFile
             if (!autoNextCancelled &&
                 !autoNextChainAborted &&
                 !autoNextOverlaySuppressed &&
@@ -1352,7 +1354,7 @@ class ExternalPlaybackTracker @Inject constructor(
         zidooMonitorJob = null
         if (ownsTorrentStream) {
             ownsTorrentStream = false
-            torrentService.stopStream()
+            torrentService.get().stopStream()
         }
         awaitingExternalPlayerResult = false
         pendingMetadata = null
@@ -1402,19 +1404,19 @@ class ExternalPlaybackTracker @Inject constructor(
     private suspend fun getResumePosition(metadata: ExternalPlaybackMetadata): Long {
         if (metadata.contentType.equals("cloud", ignoreCase = true)) {
             val sessionToken = pendingCloudSessionToken ?: loadPersistedCloudSessionToken()
-            val playbackContext = cloudPlaybackSessionStore.load(sessionToken) ?: return 0L
+            val playbackContext = cloudPlaybackSessionStore.get().load(sessionToken) ?: return 0L
             val file = playbackContext.fileForVideoId(metadata.videoId) ?: return 0L
-            return cloudPlaybackProgressStore.load(playbackContext.item, file)?.resumePositionMs ?: 0L
+            return cloudPlaybackProgressStore.get().load(playbackContext.item, file)?.resumePositionMs ?: 0L
         }
         val flow = if (metadata.season != null && metadata.episode != null) {
-            watchProgressRepository.getEpisodeProgress(
+            watchProgressRepository.get().getEpisodeProgress(
                 metadata.contentId,
                 metadata.season,
                 metadata.episode,
                 metadata.profileId
             )
         } else {
-            watchProgressRepository.getProgress(metadata.contentId, metadata.profileId)
+            watchProgressRepository.get().getProgress(metadata.contentId, metadata.profileId)
         }
         val wp = flow.firstOrNull() ?: return 0L
         if (wp.isCompleted()) return 0L
@@ -1459,7 +1461,7 @@ class ExternalPlaybackTracker @Inject constructor(
                 "content=${metadata.contentId}, video=${metadata.videoId}, " +
                 "progressPct=${progress.progressPercentage}, isInProgress=${progress.isInProgress()}")
             try {
-                watchProgressRepository.saveProgress(progress, metadata.profileId)
+                watchProgressRepository.get().saveProgress(progress, metadata.profileId)
             } catch (error: IOException) {
                 Log.w(TAG, "Watch progress could not be saved", error)
             }
@@ -1472,11 +1474,11 @@ class ExternalPlaybackTracker @Inject constructor(
             if (progressPercent > 0f) {
                 val scrobbleItem = buildScrobbleItem(metadata)
                 if (scrobbleItem != null) {
-                    trackingScrobbleCoordinator.scrobble(
+                    trackingScrobbleCoordinator.get().scrobble(
                         TrackingScrobbleAction.START,
                         TrackingScrobbleEvent(scrobbleItem, 0.0)
                     )
-                    trackingScrobbleCoordinator.scrobble(
+                    trackingScrobbleCoordinator.get().scrobble(
                         TrackingScrobbleAction.STOP,
                         TrackingScrobbleEvent(scrobbleItem, progressPercent.toDouble())
                     )
@@ -1493,9 +1495,9 @@ class ExternalPlaybackTracker @Inject constructor(
         completed: Boolean
     ) {
         if (!completed && positionMs < 1_000L) return
-        val playbackContext = cloudPlaybackSessionStore.load(sessionToken) ?: return
+        val playbackContext = cloudPlaybackSessionStore.get().load(sessionToken) ?: return
         val file = playbackContext.fileForVideoId(metadata.videoId) ?: return
-        cloudPlaybackProgressStore.save(
+        cloudPlaybackProgressStore.get().save(
             item = playbackContext.item,
             file = file,
             positionMs = positionMs,

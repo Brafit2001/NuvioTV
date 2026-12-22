@@ -34,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -96,6 +97,7 @@ import com.nuvio.tv.ui.components.FocusGifOverlay
 import com.nuvio.tv.ui.components.collectionFolderCardImageUrl
 import com.nuvio.tv.ui.components.nuvioCardDepth
 import com.nuvio.tv.ui.components.rememberArtworkBackedCardGlow
+import kotlinx.coroutines.flow.first
 
 @OptIn(ExperimentalTvMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalComposeUiApi::class)
 @Composable
@@ -121,7 +123,12 @@ fun GridHomeContent(
     onFocusedRowKeyChanged: (String?) -> Unit = {},
     scrollToTopTrigger: Int = 0
 ) {
+    val rows by rememberUpdatedState(uiState.homeRows)
+    val gridWindow = remember {
+        HomeGridWindow { rows.none { it is HomeRow.PlaceholderCatalog } }
+    }
     val gridState = rememberLazyGridState(
+        cacheWindow = gridWindow,
         initialFirstVisibleItemIndex = gridFocusState.verticalScrollIndex,
         initialFirstVisibleItemScrollOffset = gridFocusState.verticalScrollOffset
     )
@@ -269,13 +276,11 @@ fun GridHomeContent(
     }
 
     // Once the user scrolls, initial focus must not pull back to the hero.
-    var userScrolledGrid by remember { mutableStateOf(false) }
     LaunchedEffect(gridState) {
         snapshotFlow {
             gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 0
-        }.collect { scrolledAway ->
-            if (scrolledAway) userScrolledGrid = true
-        }
+        }.first { it }
+        gridWindow.hasScrolled = true
     }
 
     // Keyed on the "is there something focusable" booleans (not gridItems.size, which
@@ -296,7 +301,7 @@ fun GridHomeContent(
         hasContinueWatching,
         hasStandaloneFocusableGridItem
     ) {
-        if (!shouldRequestInitialFocus || userScrolledGrid) return@LaunchedEffect
+        if (!shouldRequestInitialFocus || gridWindow.hasScrolled) return@LaunchedEffect
         if (hasContinueWatching && !hasHero) return@LaunchedEffect
         val targetRequester = when {
             hasHero -> heroFocusRequester
@@ -306,7 +311,7 @@ fun GridHomeContent(
 
         repeat(8) {
             withFrameNanos { }
-            if (userScrolledGrid) return@LaunchedEffect
+            if (gridWindow.hasScrolled) return@LaunchedEffect
             if (runCatching { targetRequester.requestFocus(); true }.getOrDefault(false)) {
                 return@LaunchedEffect
             }
@@ -475,6 +480,21 @@ fun GridHomeContent(
             result
         }
 
+        // A fallback is only used on entry. Don't invalidate the whole grid for
+        // every horizontal step while focus is already inside it.
+        val restoreTarget = if (contentHasFocus.value) {
+            FocusRequester.Default
+        } else {
+            when (activeCwRowKey.value) {
+                "continue_watching" -> cwRowFocusRequester
+                "upcoming_section" -> upcomingRowFocusRequester
+                else -> {
+                    val lastKey = lastFocusedGridItemKey.value
+                    if (hasHero && lastKey == null) heroFocusRequester
+                    else lastKey?.let(focusRequesters::get) ?: FocusRequester.Default
+                }
+            }
+        }
         LazyVerticalGrid(
             state = gridState,
             columns = GridCells.Adaptive(minSize = gridColumnMinSize),
@@ -484,18 +504,7 @@ fun GridHomeContent(
                     contentHasFocus.value = it.hasFocus
                 }
                 .focusRequester(contentFocusRequester)
-                .focusRestorer {
-                    val cwRow = activeCwRowKey.value
-                    val fromCwRow = when (cwRow) {
-                        "continue_watching" -> cwRowFocusRequester
-                        "upcoming_section" -> upcomingRowFocusRequester
-                        else -> null
-                    }
-                    val lastKey = lastFocusedGridItemKey.value
-                    val fromGrid = lastKey?.let { key -> focusRequesters[key] }
-                    val fromHero = if (hasHero && lastKey == null) heroFocusRequester else null
-                    fromCwRow ?: fromGrid ?: fromHero ?: FocusRequester.Default
-                }
+                .focusRestorer(restoreTarget)
                 .dpadRepeatThrottle(),
             contentPadding = PaddingValues(
                 start = NuvioTheme.spacing.xxxl,

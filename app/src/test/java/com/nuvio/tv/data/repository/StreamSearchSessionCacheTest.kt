@@ -21,6 +21,33 @@ import org.junit.Test
 class StreamSearchSessionCacheTest {
 
     @Test
+    fun `picker joins a movie search started on click after the first observer leaves`() = runTest {
+        val cache = StreamSearchSessionCache()
+        val key = mediaKey("", "").copy(type = "movie", season = null, episode = null)
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val requests = AtomicInteger()
+        val result = listOf(AddonStreams("movie source", null, emptyList()))
+        val onClick = cache.observe(key, forceRefresh = false) {
+            flow {
+                requests.incrementAndGet()
+                started.complete(Unit)
+                release.await()
+                emit(NetworkResult.Success(result))
+            }
+        }
+        assertEquals(NetworkResult.Loading, onClick.first())
+        started.await()
+        val picker = cache.observe(key, forceRefresh = false) {
+            countedResult(requests, "duplicate")
+        }
+        assertEquals(NetworkResult.Loading, picker.first())
+        release.complete(Unit)
+        assertEquals(NetworkResult.Success(result), picker.first { it is NetworkResult.Success })
+        assertEquals(1, requests.get())
+    }
+
+    @Test
     fun `full search leaves an in-flight plugin continuation running`() = runTest {
         val cache = StreamSearchSessionCache()
         val pluginCancelled = AtomicBoolean(false)

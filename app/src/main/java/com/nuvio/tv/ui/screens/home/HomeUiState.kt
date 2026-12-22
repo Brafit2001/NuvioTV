@@ -14,6 +14,7 @@ import com.nuvio.tv.domain.model.LibraryListTab
 import com.nuvio.tv.domain.model.LibrarySourceMode
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.WatchProgress
+import com.nuvio.tv.domain.model.stableKey
 
 @Immutable
 data class HomeUiState(
@@ -21,6 +22,7 @@ data class HomeUiState(
     val continueWatchingItems: List<ContinueWatchingItem> = emptyList(),
     val upcomingItems: List<ContinueWatchingItem> = emptyList(),
     val isLoading: Boolean = true,
+    val homeCatalogsExhausted: Boolean = false,
     val layoutPreferencesReady: Boolean = false,
     val error: String? = null,
     val selectedItemId: String? = null,
@@ -166,6 +168,13 @@ data class NextUpInfo(
 
 @Immutable
 sealed class HomeRow {
+    val stableRowKey: String
+        get() = when (this) {
+            is Catalog -> row.stableKey()
+            is CollectionRow -> "collection_${collection.id}"
+            is PlaceholderCatalog -> stableCatalogKey
+        }
+
     @Immutable
     data class Catalog(val row: CatalogRow) : HomeRow()
 

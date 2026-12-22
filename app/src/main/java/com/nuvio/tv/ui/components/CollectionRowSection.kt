@@ -39,7 +39,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.BringIntoViewSpec
@@ -181,16 +180,9 @@ fun CollectionRowSection(
                 modifier = Modifier
                     .fillMaxWidth()
                     .focusRequester(rowFocusRequester)
-                    .focusRestorer {
-                        val visibleIndices = listState.layoutInfo.visibleItemsInfo.map { it.index }
-                        val restoreIdx = lastFocusedItemIndex.takeIf { it in visibleIndices }
-                            ?: visibleIndices.firstOrNull()
-                        restoreIdx?.let { index ->
-                            collection.folders.getOrNull(index)?.let { folder ->
-                                itemFocusRequesters[folderFocusKey(index, folder)]
-                            }
-                        }
-                            ?: FocusRequester.Default
+                    .restoreVisibleRowFocus(listState, collection.folders.size, lastFocusedItemIndex) { index ->
+                        val key = folderFocusKey(index, collection.folders[index])
+                        itemFocusRequesters.getOrPut(key) { FocusRequester() }
                     }
                     .focusGroup(),
                 contentPadding = PaddingValues(start = NuvioTheme.spacing.xxxl, end = 200.dp),

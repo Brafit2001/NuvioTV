@@ -23,7 +23,6 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.focusGroup
@@ -38,7 +37,6 @@ import androidx.compose.ui.res.stringResource
 import com.nuvio.tv.R
 import com.nuvio.tv.domain.model.ContinueWatchingCardStyle
 import com.nuvio.tv.ui.screens.home.ContinueWatchingItem
-import kotlin.math.abs
 
 @OptIn(ExperimentalTvMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
@@ -118,19 +116,8 @@ fun GridContinueWatchingSection(
                         Modifier.fillMaxWidth()
                 )
                 .focusRequester(rowFocusRequester)
-                .focusRestorer {
-                    // Take the remembered card when it is on screen, otherwise the nearest one
-                    // that is, the way the classic row does it. Falling back to whichever
-                    // requester was registered first can hand focus to a card that is not
-                    // composed, and focus then lands wherever the directional search goes.
-                    val visible = listState.layoutInfo.visibleItemsInfo
-                        .map { it.index }
-                        .filter { it in items.indices }
-                    val remembered = lastFocusedIndex.intValue
-                    val idx = remembered.takeIf { it in visible }
-                        ?: visible.minByOrNull { abs(it - remembered) }
-                    idx?.let { focusRequesters[it] }
-                        ?: FocusRequester.Default
+                .restoreVisibleRowFocus(listState, items.size, lastFocusedIndex.intValue, nearest = true) { index ->
+                    focusRequesters.getOrPut(index) { FocusRequester() }
                 }
                 .focusGroup(),
             contentPadding = PaddingValues(horizontal = 36.dp, vertical = NuvioTheme.spacing.none),

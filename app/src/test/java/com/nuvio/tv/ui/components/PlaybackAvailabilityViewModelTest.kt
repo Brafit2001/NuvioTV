@@ -57,7 +57,8 @@ class PlaybackAvailabilityViewModelTest {
                 pluginDataStore,
                 metaRepository,
                 serverRepository,
-                serverStreams
+                serverStreams,
+                streams = dagger.Lazy { error("Checking availability must not start a search") }
             )
             viewModelStore.put("availability", viewModel)
             backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {

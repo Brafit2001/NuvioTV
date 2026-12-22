@@ -159,14 +159,165 @@ class LayoutPreferenceDataStore @Inject constructor(
     private fun positiveOrDefault(value: Int?, defaultValue: Int): Int =
         value?.takeIf { it > 0 } ?: defaultValue
 
-    val selectedLayout: Flow<HomeLayout> = profileFlow { prefs ->
-        val layoutName = prefs[layoutKey] ?: HomeLayout.MODERN.name
-        try {
-            HomeLayout.valueOf(layoutName)
-        } catch (e: IllegalArgumentException) {
-            HomeLayout.MODERN
-        }
+    /** Project all the settings a screen needs from a single profile emission.
+     * Each accessor also backs its individual settings flow, including legacy defaults. */
+    internal fun <T> observeLayout(read: (LayoutSnapshot) -> T): Flow<T> =
+        profileManager.activeProfileId.flatMapLatest { profileId -> observeLayout(profileId, read) }
+
+    // A profile's first snapshot signals readiness even if it matches the last profile.
+    internal fun <T> observeLayout(profileId: Int, read: (LayoutSnapshot) -> T): Flow<T> =
+        store(profileId).data.map { read(LayoutSnapshot(it)) }.distinctUntilChanged()
+
+    internal inner class LayoutSnapshot(private val prefs: Preferences) {
+        val selectedLayout: HomeLayout
+            get() {
+                val layoutName = prefs[layoutKey] ?: HomeLayout.MODERN.name
+                return try {
+                    HomeLayout.valueOf(layoutName)
+                } catch (e: IllegalArgumentException) {
+                    HomeLayout.MODERN
+                }
+            }
+
+        val hasChosenLayout: Boolean
+            get() = prefs[hasChosenKey] ?: false
+
+        val heroCatalogSelections: List<String>
+            get() {
+                val multiSelection = parseCatalogKeys(prefs.getStringOrMigrateSet(heroCatalogKeysKey))
+                return if (multiSelection.isNotEmpty()) {
+                    multiSelection
+                } else {
+                    prefs.getStringOrMigrateSet(heroCatalogKey)
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let(::listOf)
+                        .orEmpty()
+                }
+            }
+
+        val sidebarCollapsedByDefault: Boolean
+            get() = prefs[sidebarCollapsedKey] ?: false
+
+        val modernSidebarEnabled: Boolean
+            get() = prefs[modernSidebarEnabledKey] ?: prefs[legacyModernSidebarEnabledKey] ?: false
+
+        val modernSidebarBlurEnabled: Boolean
+            get() = prefs[modernSidebarBlurEnabledKey] ?: false
+
+        val modernLandscapePostersEnabled: Boolean
+            get() = prefs[modernLandscapePostersEnabledKey] ?: false
+
+        val modernHeroFullScreenBackdropEnabled: Boolean
+            get() = prefs[modernHeroFullScreenBackdropKey] ?: false
+
+        val heroSectionEnabled: Boolean
+            get() = prefs[heroSectionEnabledKey] ?: true
+
+        val discoverLocation: DiscoverLocation
+            get() {
+                val stored = prefs[discoverLocationKey] ?: DiscoverLocation.IN_SEARCH.name
+                return runCatching { DiscoverLocation.valueOf(stored) }
+                    .getOrDefault(DiscoverLocation.IN_SEARCH)
+            }
+
+        val posterLabelsEnabled: Boolean
+            get() = prefs[posterLabelsEnabledKey] ?: true
+
+        val catalogAddonNameEnabled: Boolean
+            get() = prefs[catalogAddonNameEnabledKey] ?: true
+
+        val catalogTypeSuffixEnabled: Boolean
+            get() = prefs[catalogTypeSuffixEnabledKey] ?: true
+
+        val classicFocusGradientEnabled: Boolean
+            get() = prefs[classicFocusGradientEnabledKey] ?: false
+
+        val focusedPosterBackdropExpandEnabled: Boolean
+            get() = prefs[focusedPosterBackdropExpandEnabledKey] ?: true
+
+        val focusedPosterBackdropExpandDelaySeconds: Int
+            get() = (prefs[focusedPosterBackdropExpandDelaySecondsKey]
+                ?: DEFAULT_FOCUSED_POSTER_BACKDROP_EXPAND_DELAY_SECONDS)
+                .coerceAtLeast(MIN_FOCUSED_POSTER_BACKDROP_EXPAND_DELAY_SECONDS)
+
+        val focusedPosterBackdropTrailerEnabled: Boolean
+            get() = prefs[focusedPosterBackdropTrailerEnabledKey] ?: false
+
+        val focusedPosterBackdropTrailerMuted: Boolean
+            get() = prefs[focusedPosterBackdropTrailerMutedKey] ?: true
+
+        val focusedPosterBackdropTrailerPlaybackTarget: FocusedPosterTrailerPlaybackTarget
+            get() {
+                val stored = prefs[focusedPosterBackdropTrailerPlaybackTargetKey]
+                    ?: FocusedPosterTrailerPlaybackTarget.HERO_MEDIA.name
+                return runCatching { FocusedPosterTrailerPlaybackTarget.valueOf(stored) }
+                    .getOrDefault(FocusedPosterTrailerPlaybackTarget.HERO_MEDIA)
+            }
+
+        val posterCardWidthDp: Int
+            get() = positiveOrDefault(prefs[posterCardWidthDpKey], DEFAULT_POSTER_CARD_WIDTH_DP)
+
+        val posterCardHeightDp: Int
+            get() = positiveOrDefault(prefs[posterCardHeightDpKey], DEFAULT_POSTER_CARD_HEIGHT_DP)
+
+        val posterCardCornerRadiusDp: Int
+            get() = prefs[posterCardCornerRadiusDpKey] ?: DEFAULT_POSTER_CARD_CORNER_RADIUS_DP
+
+        val cardDepthStyle: CardDepthStyle
+            get() = CardDepthStyle(
+                enabled = prefs[cardDepthEnabledKey] ?: false,
+                edgeStrength = (prefs[cardDepthEdgeStrengthKey]
+                    ?: DEFAULT_CARD_DEPTH_EDGE_STRENGTH).coerceIn(0, 100),
+                sheenStrength = (prefs[cardDepthSheenStrengthKey]
+                    ?: DEFAULT_CARD_DEPTH_SHEEN_STRENGTH).coerceIn(0, 100),
+                edgeCoverage = (prefs[cardDepthEdgeCoverageKey]
+                    ?: DEFAULT_CARD_DEPTH_EDGE_COVERAGE).coerceIn(0, 100),
+                postersEnabled = prefs[cardDepthPostersEnabledKey] ?: true,
+                continueWatchingEnabled = prefs[cardDepthContinueWatchingEnabledKey] ?: true,
+                episodeCardsEnabled = prefs[cardDepthEpisodeCardsEnabledKey] ?: true,
+                castEnabled = prefs[cardDepthCastEnabledKey] ?: true,
+                trailersEnabled = prefs[cardDepthTrailersEnabledKey] ?: true
+            )
+
+        val alwaysShowLandscapeClearlogo: Boolean
+            get() = prefs[alwaysShowLandscapeClearlogoKey] ?: false
+
+        val heroDescriptionAutoScrollEnabled: Boolean
+            get() = prefs[heroDescriptionAutoScrollEnabledKey] ?: false
+
+        val homeImdbRatingsVisibility: HomeImdbRatingsVisibility
+            get() {
+                val stored = prefs[homeImdbRatingsVisibilityKey] ?: HomeImdbRatingsVisibility.SHOW_ALL.name
+                return runCatching { HomeImdbRatingsVisibility.valueOf(stored) }
+                    .getOrDefault(HomeImdbRatingsVisibility.SHOW_ALL)
+            }
+
+        val detailImdbRatingsVisibility: DetailImdbRatingsVisibility
+            get() {
+                val stored = prefs[detailImdbRatingsVisibilityKey] ?: DetailImdbRatingsVisibility.SHOW_ALL.name
+                return runCatching { DetailImdbRatingsVisibility.valueOf(stored) }
+                    .getOrDefault(DetailImdbRatingsVisibility.SHOW_ALL)
+                    .asEpisodeVisibility()
+            }
+
+        val hideUnreleasedContent: Boolean
+            get() = prefs[hideUnreleasedContentKey] ?: false
+
+        val showFullReleaseDate: Boolean
+            get() = prefs[showFullReleaseDateKey] ?: true
+
+        val smoothBringIntoViewEnabled: Boolean
+            get() = prefs[smoothBringIntoViewEnabledKey] ?: true
+
+        val fastHorizontalNavigationEnabled: Boolean
+            get() = prefs[fastHorizontalNavigationEnabledKey] ?: false
+
+        val composeHighlighterEnabled: Boolean
+            get() = prefs[composeHighlighterEnabledKey] ?: false
     }
+
+    val selectedLayout: Flow<HomeLayout> = observeLayout { it.selectedLayout }
 
     val continueWatchingEnabled: Flow<Boolean> = profileFlow { prefs ->
         prefs[continueWatchingEnabledKey] ?: true
@@ -181,86 +332,53 @@ class LayoutPreferenceDataStore @Inject constructor(
         }
     }
 
-    val hasChosenLayout: Flow<Boolean> = profileFlow { prefs ->
-        prefs[hasChosenKey] ?: false
-    }
+    val hasChosenLayout: Flow<Boolean> = observeLayout { it.hasChosenLayout }
 
-    val heroCatalogSelections: Flow<List<String>> = profileFlow { prefs ->
-        val multiSelection = parseCatalogKeys(prefs.getStringOrMigrateSet(heroCatalogKeysKey))
-        if (multiSelection.isNotEmpty()) {
-            multiSelection
-        } else {
-            prefs.getStringOrMigrateSet(heroCatalogKey)
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?.let(::listOf)
-                .orEmpty()
-        }
-    }
+    val heroCatalogSelections: Flow<List<String>> = observeLayout { it.heroCatalogSelections }
 
     val heroCatalogSelection: Flow<String?> = heroCatalogSelections.map { selections ->
         selections.firstOrNull()
     }.distinctUntilChanged()
 
-    val homeCatalogOrderKeys: Flow<List<String>> = profileManager.activeProfileId.flatMapLatest { pid ->
-        val profile = profileManager.profiles.value.find { it.id == pid }
-        val usePrimary = profile != null && !profile.isPrimary && profile.usesPrimaryAddons
-        val effectivePid = if (usePrimary) 1 else pid
-        factory.get(effectivePid, FEATURE).data
-            .map { prefs -> prefs.getStringOrMigrateSet(homeCatalogOrderKeysKey) }
-            .distinctUntilChanged()
-            .map { parseCatalogKeys(it) }
-    }.distinctUntilChanged()
-
-    val disabledHomeCatalogKeys: Flow<List<String>> = profileManager.activeProfileId.flatMapLatest { pid ->
-        val profile = profileManager.profiles.value.find { it.id == pid }
-        val usePrimary = profile != null && !profile.isPrimary && profile.usesPrimaryAddons
-        val effectivePid = if (usePrimary) 1 else pid
-        factory.get(effectivePid, FEATURE).data
-            .map { prefs -> prefs.getStringOrMigrateSet(disabledHomeCatalogKeysKey) }
-            .distinctUntilChanged()
-            .map { parseCatalogKeys(it) }
-    }.distinctUntilChanged()
-
-    val customCatalogTitles: Flow<Map<String, String>> = profileManager.activeProfileId.flatMapLatest { pid ->
-        val profile = profileManager.profiles.value.find { it.id == pid }
-        val usePrimary = profile != null && !profile.isPrimary && profile.usesPrimaryAddons
-        val effectivePid = if (usePrimary) 1 else pid
-        factory.get(effectivePid, FEATURE).data
-            .map { prefs -> prefs.getStringOrMigrateSet(customCatalogTitlesKey) }
-            .distinctUntilChanged()
-            .map { parseCustomTitles(it) }
-    }.distinctUntilChanged()
-
-    val sidebarCollapsedByDefault: Flow<Boolean> = profileFlow { prefs ->
-        prefs[sidebarCollapsedKey] ?: false
+    private val catalogPreferences = profileManager.addonProfileId().flatMapLatest { pid ->
+        factory.get(pid, FEATURE).data
     }
 
-    val modernSidebarEnabled: Flow<Boolean> = profileFlow { prefs ->
-        prefs[modernSidebarEnabledKey] ?: prefs[legacyModernSidebarEnabledKey] ?: false
-    }
+    internal val homeCatalogSettings = catalogPreferences
+        .map(::readHomeCatalogSettingsState)
+        .distinctUntilChanged()
 
-    val modernSidebarBlurEnabled: Flow<Boolean> = profileFlow { prefs ->
-        prefs[modernSidebarBlurEnabledKey] ?: false
-    }
+    val homeCatalogOrderKeys: Flow<List<String>> = catalogPreferences
+        .map { it.getStringOrMigrateSet(homeCatalogOrderKeysKey) }
+        .distinctUntilChanged()
+        .map(::parseCatalogKeys)
+        .distinctUntilChanged()
 
-    val modernLandscapePostersEnabled: Flow<Boolean> = profileFlow { prefs ->
-        prefs[modernLandscapePostersEnabledKey] ?: false
-    }
+    val disabledHomeCatalogKeys: Flow<List<String>> = catalogPreferences
+        .map { it.getStringOrMigrateSet(disabledHomeCatalogKeysKey) }
+        .distinctUntilChanged()
+        .map(::parseCatalogKeys)
+        .distinctUntilChanged()
 
-    val modernHeroFullScreenBackdropEnabled: Flow<Boolean> = profileFlow { prefs ->
-        prefs[modernHeroFullScreenBackdropKey] ?: false
-    }
+    val customCatalogTitles: Flow<Map<String, String>> = catalogPreferences
+        .map { it.getStringOrMigrateSet(customCatalogTitlesKey) }
+        .distinctUntilChanged()
+        .map(::parseCustomTitles)
+        .distinctUntilChanged()
 
-    val heroSectionEnabled: Flow<Boolean> = profileFlow { prefs ->
-        prefs[heroSectionEnabledKey] ?: true
-    }
+    val sidebarCollapsedByDefault: Flow<Boolean> = observeLayout { it.sidebarCollapsedByDefault }
 
-    val discoverLocation: Flow<DiscoverLocation> = profileFlow { prefs ->
-        val stored = prefs[discoverLocationKey] ?: DiscoverLocation.IN_SEARCH.name
-        runCatching { DiscoverLocation.valueOf(stored) }
-            .getOrDefault(DiscoverLocation.IN_SEARCH)
-    }
+    val modernSidebarEnabled: Flow<Boolean> = observeLayout { it.modernSidebarEnabled }
+
+    val modernSidebarBlurEnabled: Flow<Boolean> = observeLayout { it.modernSidebarBlurEnabled }
+
+    val modernLandscapePostersEnabled: Flow<Boolean> = observeLayout { it.modernLandscapePostersEnabled }
+
+    val modernHeroFullScreenBackdropEnabled: Flow<Boolean> = observeLayout { it.modernHeroFullScreenBackdropEnabled }
+
+    val heroSectionEnabled: Flow<Boolean> = observeLayout { it.heroSectionEnabled }
+
+    val discoverLocation: Flow<DiscoverLocation> = observeLayout { it.discoverLocation }
 
     val lastNonOffDiscoverLocation: Flow<DiscoverLocation> = profileFlow { prefs ->
         val stored = prefs[lastNonOffDiscoverLocationKey]
@@ -272,76 +390,32 @@ class LayoutPreferenceDataStore @Inject constructor(
             .getOrDefault(DiscoverLocation.IN_SEARCH)
     }
 
-    val posterLabelsEnabled: Flow<Boolean> = profileFlow { prefs ->
-        prefs[posterLabelsEnabledKey] ?: true
-    }
+    val posterLabelsEnabled: Flow<Boolean> = observeLayout { it.posterLabelsEnabled }
 
-    val catalogAddonNameEnabled: Flow<Boolean> = profileFlow { prefs ->
-        prefs[catalogAddonNameEnabledKey] ?: true
-    }
+    val catalogAddonNameEnabled: Flow<Boolean> = observeLayout { it.catalogAddonNameEnabled }
 
-    val catalogTypeSuffixEnabled: Flow<Boolean> = profileFlow { prefs ->
-        prefs[catalogTypeSuffixEnabledKey] ?: true
-    }
+    val catalogTypeSuffixEnabled: Flow<Boolean> = observeLayout { it.catalogTypeSuffixEnabled }
 
-    val classicFocusGradientEnabled: Flow<Boolean> = profileFlow { prefs ->
-        prefs[classicFocusGradientEnabledKey] ?: false
-    }
+    val classicFocusGradientEnabled: Flow<Boolean> = observeLayout { it.classicFocusGradientEnabled }
 
-    val focusedPosterBackdropExpandEnabled: Flow<Boolean> = profileFlow { prefs ->
-        prefs[focusedPosterBackdropExpandEnabledKey] ?: true
-    }
+    val focusedPosterBackdropExpandEnabled: Flow<Boolean> = observeLayout { it.focusedPosterBackdropExpandEnabled }
 
-    val focusedPosterBackdropExpandDelaySeconds: Flow<Int> = profileFlow { prefs ->
-        (prefs[focusedPosterBackdropExpandDelaySecondsKey]
-            ?: DEFAULT_FOCUSED_POSTER_BACKDROP_EXPAND_DELAY_SECONDS)
-            .coerceAtLeast(MIN_FOCUSED_POSTER_BACKDROP_EXPAND_DELAY_SECONDS)
-    }
+    val focusedPosterBackdropExpandDelaySeconds: Flow<Int> = observeLayout { it.focusedPosterBackdropExpandDelaySeconds }
 
-    val focusedPosterBackdropTrailerEnabled: Flow<Boolean> = profileFlow { prefs ->
-        prefs[focusedPosterBackdropTrailerEnabledKey] ?: false
-    }
+    val focusedPosterBackdropTrailerEnabled: Flow<Boolean> = observeLayout { it.focusedPosterBackdropTrailerEnabled }
 
-    val focusedPosterBackdropTrailerMuted: Flow<Boolean> = profileFlow { prefs ->
-        prefs[focusedPosterBackdropTrailerMutedKey] ?: true
-    }
+    val focusedPosterBackdropTrailerMuted: Flow<Boolean> = observeLayout { it.focusedPosterBackdropTrailerMuted }
 
     val focusedPosterBackdropTrailerPlaybackTarget: Flow<FocusedPosterTrailerPlaybackTarget> =
-        profileFlow { prefs ->
-            val stored = prefs[focusedPosterBackdropTrailerPlaybackTargetKey]
-                ?: FocusedPosterTrailerPlaybackTarget.HERO_MEDIA.name
-            runCatching { FocusedPosterTrailerPlaybackTarget.valueOf(stored) }
-                .getOrDefault(FocusedPosterTrailerPlaybackTarget.HERO_MEDIA)
-        }
+        observeLayout { it.focusedPosterBackdropTrailerPlaybackTarget }
 
-    val posterCardWidthDp: Flow<Int> = profileFlow { prefs ->
-        positiveOrDefault(prefs[posterCardWidthDpKey], DEFAULT_POSTER_CARD_WIDTH_DP)
-    }
+    val posterCardWidthDp: Flow<Int> = observeLayout { it.posterCardWidthDp }
 
-    val posterCardHeightDp: Flow<Int> = profileFlow { prefs ->
-        positiveOrDefault(prefs[posterCardHeightDpKey], DEFAULT_POSTER_CARD_HEIGHT_DP)
-    }
+    val posterCardHeightDp: Flow<Int> = observeLayout { it.posterCardHeightDp }
 
-    val posterCardCornerRadiusDp: Flow<Int> = profileFlow { prefs ->
-        prefs[posterCardCornerRadiusDpKey] ?: DEFAULT_POSTER_CARD_CORNER_RADIUS_DP
-    }
+    val posterCardCornerRadiusDp: Flow<Int> = observeLayout { it.posterCardCornerRadiusDp }
 
-    val cardDepthStyle: Flow<CardDepthStyle> = profileFlow { prefs ->
-        CardDepthStyle(
-            enabled = prefs[cardDepthEnabledKey] ?: false,
-            edgeStrength = (prefs[cardDepthEdgeStrengthKey]
-                ?: DEFAULT_CARD_DEPTH_EDGE_STRENGTH).coerceIn(0, 100),
-            sheenStrength = (prefs[cardDepthSheenStrengthKey]
-                ?: DEFAULT_CARD_DEPTH_SHEEN_STRENGTH).coerceIn(0, 100),
-            edgeCoverage = (prefs[cardDepthEdgeCoverageKey]
-                ?: DEFAULT_CARD_DEPTH_EDGE_COVERAGE).coerceIn(0, 100),
-            postersEnabled = prefs[cardDepthPostersEnabledKey] ?: true,
-            continueWatchingEnabled = prefs[cardDepthContinueWatchingEnabledKey] ?: true,
-            episodeCardsEnabled = prefs[cardDepthEpisodeCardsEnabledKey] ?: true,
-            castEnabled = prefs[cardDepthCastEnabledKey] ?: true,
-            trailersEnabled = prefs[cardDepthTrailersEnabledKey] ?: true
-        )
-    }
+    val cardDepthStyle: Flow<CardDepthStyle> = observeLayout { it.cardDepthStyle }
 
     val blurUnwatchedEpisodes: Flow<Boolean> = profileFlow { prefs ->
         prefs[blurUnwatchedEpisodesKey] ?: false
@@ -358,13 +432,9 @@ class LayoutPreferenceDataStore @Inject constructor(
         prefs[startupSplashEnabledKey] ?: true
     }
 
-    val alwaysShowLandscapeClearlogo: Flow<Boolean> = profileFlow { prefs ->
-        prefs[alwaysShowLandscapeClearlogoKey] ?: false
-    }
+    val alwaysShowLandscapeClearlogo: Flow<Boolean> = observeLayout { it.alwaysShowLandscapeClearlogo }
 
-    val heroDescriptionAutoScrollEnabled: Flow<Boolean> = profileFlow { prefs ->
-        prefs[heroDescriptionAutoScrollEnabledKey] ?: false
-    }
+    val heroDescriptionAutoScrollEnabled: Flow<Boolean> = observeLayout { it.heroDescriptionAutoScrollEnabled }
 
     val episodeOptionsOverlayStyle: Flow<EpisodeOptionsOverlayStyle> = profileFlow { prefs ->
         val stored = prefs[episodeOptionsOverlayStyleKey] ?: EpisodeOptionsOverlayStyle.BLUR.name
@@ -372,18 +442,9 @@ class LayoutPreferenceDataStore @Inject constructor(
             .getOrDefault(EpisodeOptionsOverlayStyle.BLUR)
     }
 
-    val homeImdbRatingsVisibility: Flow<HomeImdbRatingsVisibility> = profileFlow { prefs ->
-        val stored = prefs[homeImdbRatingsVisibilityKey] ?: HomeImdbRatingsVisibility.SHOW_ALL.name
-        runCatching { HomeImdbRatingsVisibility.valueOf(stored) }
-            .getOrDefault(HomeImdbRatingsVisibility.SHOW_ALL)
-    }
+    val homeImdbRatingsVisibility: Flow<HomeImdbRatingsVisibility> = observeLayout { it.homeImdbRatingsVisibility }
 
-    val detailImdbRatingsVisibility: Flow<DetailImdbRatingsVisibility> = profileFlow { prefs ->
-        val stored = prefs[detailImdbRatingsVisibilityKey] ?: DetailImdbRatingsVisibility.SHOW_ALL.name
-        runCatching { DetailImdbRatingsVisibility.valueOf(stored) }
-            .getOrDefault(DetailImdbRatingsVisibility.SHOW_ALL)
-            .asEpisodeVisibility()
-    }
+    val detailImdbRatingsVisibility: Flow<DetailImdbRatingsVisibility> = observeLayout { it.detailImdbRatingsVisibility }
 
     val useEpisodeThumbnailsInCw: Flow<Boolean> = profileFlow { prefs ->
         prefs[useEpisodeThumbnailsInCwKey] ?: true
@@ -415,33 +476,23 @@ class LayoutPreferenceDataStore @Inject constructor(
         prefs[preferExternalMetaAddonDetailKey] ?: true
     }.stateIn(scope, SharingStarted.Eagerly, true)
 
-    val hideUnreleasedContent: Flow<Boolean> = profileFlow { prefs ->
-        prefs[hideUnreleasedContentKey] ?: false
-    }
+    val hideUnreleasedContent: Flow<Boolean> = observeLayout { it.hideUnreleasedContent }
 
-    val showFullReleaseDate: Flow<Boolean> = profileFlow { prefs ->
-        prefs[showFullReleaseDateKey] ?: true
-    }
+    val showFullReleaseDate: Flow<Boolean> = observeLayout { it.showFullReleaseDate }
 
     val memoryOnlyVerticalScroll: Flow<Boolean> = profileFlow { prefs ->
         prefs[memoryOnlyVerticalScrollKey] ?: true
     }
 
-    val smoothBringIntoViewEnabled: Flow<Boolean> = profileFlow { prefs ->
-        prefs[smoothBringIntoViewEnabledKey] ?: true
-    }
+    val smoothBringIntoViewEnabled: Flow<Boolean> = observeLayout { it.smoothBringIntoViewEnabled }
 
-    val fastHorizontalNavigationEnabled: Flow<Boolean> = profileFlow { prefs ->
-        prefs[fastHorizontalNavigationEnabledKey] ?: false
-    }
+    val fastHorizontalNavigationEnabled: Flow<Boolean> = observeLayout { it.fastHorizontalNavigationEnabled }
 
     val followAddonsOrder: Flow<Boolean> = profileFlow { prefs ->
         prefs[followAddonsOrderKey] ?: false
     }
 
-    val composeHighlighterEnabled: Flow<Boolean> = profileFlow { prefs ->
-        prefs[composeHighlighterEnabledKey] ?: false
-    }
+    val composeHighlighterEnabled: Flow<Boolean> = observeLayout { it.composeHighlighterEnabled }
 
     /** Custom poster URL pattern with `{placeholder}` tokens. Empty string means disabled. */
     val customPosterUrlPattern: Flow<String> = profileFlow { prefs ->

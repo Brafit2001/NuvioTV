@@ -34,7 +34,7 @@ internal fun buildModernHomePresentation(
     context: Context,
     maxCatalogRows: Int? = null
 ): ModernHomePresentationState {
-    val visibleHomeRows = resolveVisibleHomeRows(input)
+    val visibleHomeRows = resolveVisibleHomeRows(input.homeRows, input.catalogRows)
     val localizedContext = context.withAppLocale()
     val strContinueWatching = localizedContext.getString(R.string.continue_watching)
     val strAirsDate = localizedContext.getString(R.string.cw_airs_date)
@@ -138,7 +138,7 @@ internal fun buildModernHomePresentation(
                         return@forEachIndexed
                     }
                     renderedCatalogRows++
-                    val rowKey = catalogRowKey(row)
+                    val rowKey = homeRow.stableRowKey
                     activeCatalogKeys += rowKey
                     val cached = cache.catalogRows[rowKey]
                     val currentLocaleTag = LocaleCache.localeTag
@@ -232,7 +232,7 @@ internal fun buildModernHomePresentation(
                         return@forEachIndexed
                     }
                     val collection = homeRow.collection
-                    val rowKey = collectionRowKey(collection)
+                    val rowKey = homeRow.stableRowKey
                     activeCollectionKeys += rowKey
                     val cached = cache.collectionRows[rowKey]
                     val canReuseMappedRow =
@@ -335,13 +335,13 @@ internal fun buildModernHomePresentation(
     )
 }
 
-private fun resolveVisibleHomeRows(input: ModernHomePresentationInput): List<HomeRow> {
-    if (input.homeRows.isNotEmpty()) {
-        val latestCatalogByKey = input.catalogRows.associateBy(::catalogRowKey)
-        return input.homeRows.mapNotNull { homeRow ->
+internal fun resolveVisibleHomeRows(homeRows: List<HomeRow>, catalogRows: List<CatalogRow>): List<HomeRow> {
+    if (homeRows.isNotEmpty()) {
+        val latestCatalogByKey = catalogRows.associateBy(::catalogRowKey)
+        return homeRows.mapNotNull { homeRow ->
             when (homeRow) {
                 is HomeRow.Catalog -> {
-                    val latest = latestCatalogByKey[catalogRowKey(homeRow.row)] ?: homeRow.row
+                    val latest = latestCatalogByKey[homeRow.stableRowKey] ?: homeRow.row
                     latest.takeIf { it.items.isNotEmpty() }?.let(HomeRow::Catalog)
                 }
                 is HomeRow.CollectionRow -> {
@@ -355,13 +355,9 @@ private fun resolveVisibleHomeRows(input: ModernHomePresentationInput): List<Hom
         }
     }
 
-    return input.catalogRows
+    return catalogRows
         .filter { it.items.isNotEmpty() }
         .map(HomeRow::Catalog)
-}
-
-private fun collectionRowKey(collection: Collection): String {
-    return "collection_${collection.id}"
 }
 
 private fun Collection.hasVisibleFolders(): Boolean {

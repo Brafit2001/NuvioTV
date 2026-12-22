@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListPrefetchStrategy
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -30,8 +29,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
-import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.runtime.withFrameNanos
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -52,6 +49,7 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.Collection
 import com.nuvio.tv.domain.model.CollectionFolder
+import com.nuvio.tv.domain.model.isCatalogPlaceholderId
 import com.nuvio.tv.domain.model.legacyKey
 import com.nuvio.tv.domain.model.stableItemKeys
 import com.nuvio.tv.domain.model.stableKey
@@ -151,16 +149,11 @@ fun ClassicHomeContent(
         null
     }
 
-    // Nested prefetch: when LazyColumn prefetches a row ahead of scrolling,
-    // pre-compose up to 2 ContentCards in its nested LazyRow across multiple frames.
-    // This spreads the composition work and prevents frame spikes when a new row scrolls in.
-    val nestedPrefetchStrategy = remember { LazyListPrefetchStrategy(nestedPrefetchItemCount = 2) }
-
     val scope = rememberCoroutineScope()
     val columnListState = rememberLazyListState(
         initialFirstVisibleItemIndex = focusState.verticalScrollIndex,
         initialFirstVisibleItemScrollOffset = focusState.verticalScrollOffset,
-        prefetchStrategy = nestedPrefetchStrategy
+        cacheWindow = homeRowsWindow
     )
     val verticalBringIntoViewSpec = remember(density, defaultBringIntoViewSpec, columnListState) {
         val topInsetPx = with(density) { CLASSIC_ROW_HEADER_FOCUS_INSET.toPx() }
@@ -287,13 +280,7 @@ fun ClassicHomeContent(
         }
     }
     val visibleRowKeys = remember(visibleHomeRows) {
-        visibleHomeRows.mapTo(mutableSetOf()) { row ->
-            when (row) {
-                is HomeRow.Catalog -> row.row.stableKey()
-                is HomeRow.CollectionRow -> "collection_${row.collection.id}"
-                is HomeRow.PlaceholderCatalog -> row.stableCatalogKey
-            }
-        }
+        visibleHomeRows.mapTo(mutableSetOf()) { it.stableRowKey }
     }
 
     LaunchedEffect(visibleRowKeys) {
@@ -438,36 +425,15 @@ fun ClassicHomeContent(
     }
 
     // Lazy catalog loading: trigger load when rows approach visibility
-    val latestOnRequestLazyCatalogLoad = rememberUpdatedState(onRequestLazyCatalogLoad)
-    val latestVisibleHomeRows = rememberUpdatedState(visibleHomeRows)
-    LaunchedEffect(columnListState) {
-        val prefetchAhead = 1
-        snapshotFlow {
-            val info = columnListState.layoutInfo
-            val firstVisible = info.visibleItemsInfo.firstOrNull()?.index ?: -1
-            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
-            firstVisible to lastVisible
-        }.collectLatest { (firstVisible, lastVisible) ->
-            if (lastVisible < 0) return@collectLatest
-            // Debounce: restarts on every new emission during rapid scroll.
-            // Only fires when visible indices stabilize for 240ms.
-            delay(240)
-            val rows = latestVisibleHomeRows.value
-            // Offset for hero + CW sections that precede homeRows in LazyColumn
-            val heroOffset = if (uiState.heroSectionEnabled && uiState.heroItems.isNotEmpty()) 1 else 0
-            val cwOffset = if (uiState.continueWatchingEnabled && uiState.continueWatchingItems.isNotEmpty()) 1 else 0
-            val rowsOffset = heroOffset + cwOffset
-            for (idx in firstVisible.coerceAtLeast(0)..(lastVisible + prefetchAhead)) {
-                val rowIdx = idx - rowsOffset
-                val row = rows.getOrNull(rowIdx) ?: continue
-                if (row is HomeRow.Catalog && row.row.isLoading &&
-                    row.row.items.firstOrNull()?.id?.startsWith("__placeholder_") == true
-                ) {
-                    val key = row.row.legacyKey()
-                    latestOnRequestLazyCatalogLoad.value(key)
-                }
-            }
-        }
+    val showContinueWatching = uiState.continueWatchingEnabled && uiState.continueWatchingItems.isNotEmpty()
+    val showUpcoming = uiState.continueWatchingEnabled && uiState.upcomingItems.isNotEmpty()
+    val rowsOffset = (if (heroVisible) 1 else 0) + (if (showContinueWatching) 1 else 0) +
+        (if (showUpcoming) 1 else 0)
+    LoadVisibleHomeCatalogs(columnListState, ahead = 2, onRequestLazyCatalogLoad) { idx ->
+        val row = (visibleHomeRows.getOrNull(idx - rowsOffset) as? HomeRow.Catalog)?.row
+        if (row != null && row.isLoading && row.items.firstOrNull()?.id.isCatalogPlaceholderId()) {
+            row.legacyKey()
+        } else null
     }
 
     val isVerticalScrollingState = remember(columnListState) {
@@ -544,11 +510,7 @@ fun ClassicHomeContent(
     val uniqueVisibleRowKeys = remember(visibleHomeRows) {
         val seen = HashMap<String, Int>(visibleHomeRows.size)
         visibleHomeRows.map { item ->
-            val base = when (item) {
-                is HomeRow.Catalog -> item.row.stableKey()
-                is HomeRow.CollectionRow -> "collection_${item.collection.id}"
-                is HomeRow.PlaceholderCatalog -> item.stableCatalogKey
-            }
+            val base = item.stableRowKey
             val count = seen[base] ?: 0
             seen[base] = count + 1
             if (count == 0) base else "${base}#dup$count"
@@ -680,7 +642,7 @@ fun ClassicHomeContent(
             }
         }
 
-        if (uiState.continueWatchingEnabled && uiState.continueWatchingItems.isNotEmpty()) {
+        if (showContinueWatching) {
             item(key = "continue_watching", contentType = "continue_watching") {
                 LaunchedEffect(cwPendingScrollToStart.intValue) {
                     if (cwPendingScrollToStart.intValue > 0) {
@@ -740,7 +702,7 @@ fun ClassicHomeContent(
             }
         }
 
-        if (uiState.continueWatchingEnabled && uiState.upcomingItems.isNotEmpty()) {
+        if (showUpcoming) {
             item(key = "upcoming_section", contentType = "upcoming_section") {
                 LaunchedEffect(upcomingPendingScrollToStart.intValue) {
                     if (upcomingPendingScrollToStart.intValue > 0) {
@@ -826,7 +788,7 @@ fun ClassicHomeContent(
                     val shouldInitialFocusFirstCatalogRow =
                         shouldRequestInitialFocus &&
                             !heroVisible &&
-                            (!uiState.continueWatchingEnabled || uiState.continueWatchingItems.isEmpty()) &&
+                            !showContinueWatching &&
                             index == 0
                     val focusedItemIndex = when {
                         shouldRestoreFocus -> focusState.focusedItemIndex
@@ -836,6 +798,7 @@ fun ClassicHomeContent(
 
                     val listState = rowStates.getOrPut(catalogKey) {
                         LazyListState(
+                            cacheWindow = classicPosterWindow,
                             firstVisibleItemIndex = focusState.catalogRowScrollStates[catalogKey] ?: 0
                         )
                     }
@@ -854,7 +817,6 @@ fun ClassicHomeContent(
                         focusedPosterBackdropTrailerMuted = uiState.focusedPosterBackdropTrailerMuted,
                         trailerPreviewUrls = stableTrailerPreviewUrls.value,
                         trailerPreviewAudioUrls = stableTrailerPreviewAudioUrls.value,
-                        onRequestTrailerPreview = onRequestTrailerPreview,
                         onItemFocus = handleMetaFocus,
                         isItemWatched = isCatalogItemWatched,
                         onItemLongPress = onCatalogItemLongPress,

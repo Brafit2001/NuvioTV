@@ -5,3 +5,6 @@ const val PLACEHOLDER_IMAGE_URL = "placeholder://empty"
 
 /** Returns true if this URL is a placeholder (not a real image). */
 fun String?.isPlaceholder(): Boolean = this == PLACEHOLDER_IMAGE_URL
+
+/** Synthetic catalog cards may receive focus, but have no metadata or playable ID. */
+fun String?.isCatalogPlaceholderId(): Boolean = this?.startsWith("__placeholder_") == true

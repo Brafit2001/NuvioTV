@@ -13,6 +13,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.collectAsState
+import androidx.hilt.navigation.HiltViewModelFactory
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.navigation.NavHostController
@@ -34,6 +37,7 @@ import com.nuvio.tv.ui.screens.addon.CatalogOrderScreen
 import com.nuvio.tv.ui.screens.library.LibraryScreen
 import com.nuvio.tv.ui.screens.player.PlayerExitReason
 import com.nuvio.tv.ui.screens.player.PlayerScreen
+import com.nuvio.tv.ui.screens.player.PlayerViewModel
 import com.nuvio.tv.ui.screens.player.PostPlayRecommendation
 import com.nuvio.tv.ui.screens.player.playerBackOpensCurrentEpisodeStreams
 import com.nuvio.tv.ui.screens.party.PartyScreen
@@ -49,6 +53,7 @@ import com.nuvio.tv.ui.screens.settings.SupportersContributorsScreen
 import com.nuvio.tv.ui.screens.settings.ThemeSettingsScreen
 import com.nuvio.tv.ui.screens.settings.TrackingSettingsScreen
 import com.nuvio.tv.ui.screens.settings.TmdbSettingsScreen
+import com.nuvio.tv.ui.screens.stream.StreamPlaybackInfo
 import com.nuvio.tv.ui.screens.stream.StreamScreen
 import com.nuvio.tv.ui.screens.home.ContinueWatchingItem
 import com.nuvio.tv.ui.screens.account.AuthQrSignInScreen
@@ -64,13 +69,13 @@ fun NuvioNavHost(
     startDestination: String = Screen.Home.route,
     hideBuiltInHeaders: Boolean = false
 ) {
-    PlaybackAvailabilityProvider {
+    PlaybackAvailabilityProvider { startMovieSearch ->
         // The NavController keeps its back stack ViewModels in the store of the owner it is
         // composed under, so use the session store when MainActivity provides one.
         val navViewModelStoreOwner = LocalNavViewModelStoreOwner.current
             ?: checkNotNull(LocalViewModelStoreOwner.current)
         CompositionLocalProvider(LocalViewModelStoreOwner provides navViewModelStoreOwner) {
-            PlaybackNavHost(navController, startDestination, hideBuiltInHeaders)
+            PlaybackNavHost(navController, startDestination, hideBuiltInHeaders, startMovieSearch)
         }
     }
 }
@@ -79,7 +84,8 @@ fun NuvioNavHost(
 private fun PlaybackNavHost(
     navController: NavHostController,
     startDestination: String,
-    hideBuiltInHeaders: Boolean
+    hideBuiltInHeaders: Boolean,
+    startMovieSearch: (String, String) -> Unit
 ) {
     val playbackAvailability = LocalPlaybackAvailability.current
     val context = LocalContext.current
@@ -207,6 +213,7 @@ private fun PlaybackNavHost(
                 onMovieClick = { movie, addon ->
                     val backdrop = HeroBackdropState.consumeAndClear() ?: movie.background ?: movie.landscapePoster
                     if (playbackAvailability.canStream(movie.apiType, movie.id)) {
+                        startMovieSearch(movie.apiType, movie.id)
                         navController.navigate(
                             Screen.Stream.createRoute(
                                 videoId = movie.id, contentType = movie.apiType, title = movie.name,
@@ -224,6 +231,14 @@ private fun PlaybackNavHost(
                     if (!playbackAvailability.canStream(item)) {
                         Toast.makeText(context, R.string.playback_unavailable_message, Toast.LENGTH_SHORT).show()
                         return@onContinueWatchingClick
+                    }
+                    if (item is ContinueWatchingItem.InProgress && !item.shufflePlayback) {
+                        val progress = item.progress
+                        if (progress.contentType.equals("movie", ignoreCase = true) && progress.isInProgress() &&
+                            progress.season == null && progress.episode == null
+                        ) {
+                            startMovieSearch(progress.contentType, progress.videoId)
+                        }
                     }
                     navController.navigate(createContinueWatchingRoute(item))
                 },
@@ -541,6 +556,62 @@ private fun PlaybackNavHost(
             val startFromBeginning = streamArgs
                 ?.getString("startFromBeginning")
                 ?.toBooleanStrictOrNull() == true
+            fun openPlayer(playbackInfo: StreamPlaybackInfo, autoPlay: Boolean) {
+                val url = playbackInfo.url
+                    ?: if (playbackInfo.isTorrent) "torrent://${playbackInfo.infoHash}" else return
+                navController.navigate(
+                    Screen.Player.createRoute(
+                        streamUrl = url,
+                        title = playbackInfo.title,
+                        streamName = playbackInfo.streamName,
+                        year = playbackInfo.year,
+                        headers = playbackInfo.headers,
+                        contentId = playbackInfo.contentId,
+                        contentType = playbackInfo.contentType,
+                        contentName = playbackInfo.contentName,
+                        poster = playbackInfo.poster,
+                        backdrop = playbackInfo.backdrop,
+                        logo = playbackInfo.logo,
+                        videoId = playbackInfo.videoId,
+                        season = playbackInfo.season,
+                        episode = playbackInfo.episode,
+                        episodeTitle = playbackInfo.episodeTitle,
+                        bingeGroup = playbackInfo.bingeGroup,
+                        autoPlayNav = autoPlay,
+                        returnToDetailOnBack = returnToDetailOnBack,
+                        returnToHomeOnBack = returnToHomeOnBack,
+                        filename = playbackInfo.filename,
+                        videoHash = playbackInfo.videoHash,
+                        videoSize = playbackInfo.videoSize,
+                        startFromBeginning = startFromBeginning,
+                        addonName = playbackInfo.addonName,
+                        addonLogo = playbackInfo.addonLogo,
+                        streamDescription = playbackInfo.streamDescription,
+                        infoHash = playbackInfo.infoHash,
+                        fileIdx = playbackInfo.fileIdx,
+                        sources = playbackInfo.sources,
+                        contentLanguage = playbackInfo.contentLanguage,
+                        profileId = playbackInfo.profileId,
+                        audioDelayMs = playbackInfo.audioDelayMs,
+                        audioDelayLanguage = playbackInfo.audioDelayLanguage,
+                        requestedAudio = playbackInfo.requestedAudio
+                    )
+                ) {
+                    if (autoPlay) popUpTo(Screen.Stream.route) { inclusive = true }
+                }
+
+                // Use the committed destination's own arguments and store. The first
+                // composition reuses this player while its progress and settings load.
+                val entry = navController.currentBackStackEntry ?: return
+                if (entry.destination.route != Screen.Player.route ||
+                    !entry.lifecycle.currentState.isAtLeast(Lifecycle.State.CREATED)
+                ) return
+                val factory = HiltViewModelFactory(context, entry)
+                val player = ViewModelProvider(entry, factory)[PlayerViewModel::class.java]
+                player.attachHostActivity(context as? android.app.Activity)
+                player.startInitialPlaybackIfNeeded()
+            }
+
             StreamScreen(
                 onMovieDetails = {
                     navController.navigate(
@@ -588,96 +659,8 @@ private fun PlaybackNavHost(
                         navController.popBackStack()
                     }
                 },
-                onStreamSelected = { playbackInfo ->
-                    val streamUrl = playbackInfo.url
-                        ?: if (playbackInfo.isTorrent) "torrent://${playbackInfo.infoHash}" else null
-                    streamUrl?.let { url ->
-                        navController.navigate(
-                            Screen.Player.createRoute(
-                                streamUrl = url,
-                                title = playbackInfo.title,
-                                streamName = playbackInfo.streamName,
-                                year = playbackInfo.year,
-                                headers = playbackInfo.headers,
-                                contentId = playbackInfo.contentId,
-                                contentType = playbackInfo.contentType,
-                                contentName = playbackInfo.contentName,
-                                poster = playbackInfo.poster,
-                                backdrop = playbackInfo.backdrop,
-                                logo = playbackInfo.logo,
-                                videoId = playbackInfo.videoId,
-                                season = playbackInfo.season,
-                                episode = playbackInfo.episode,
-                                episodeTitle = playbackInfo.episodeTitle,
-                                bingeGroup = playbackInfo.bingeGroup,
-                                autoPlayNav = false,
-                                returnToDetailOnBack = returnToDetailOnBack,
-                                returnToHomeOnBack = returnToHomeOnBack,
-                                filename = playbackInfo.filename,
-                                videoHash = playbackInfo.videoHash,
-                                videoSize = playbackInfo.videoSize,
-                                startFromBeginning = startFromBeginning,
-                                addonName = playbackInfo.addonName,
-                                addonLogo = playbackInfo.addonLogo,
-                                streamDescription = playbackInfo.streamDescription,
-                                infoHash = playbackInfo.infoHash,
-                                fileIdx = playbackInfo.fileIdx,
-                                sources = playbackInfo.sources,
-                                contentLanguage = playbackInfo.contentLanguage,
-                                profileId = playbackInfo.profileId,
-                                audioDelayMs = playbackInfo.audioDelayMs,
-                                audioDelayLanguage = playbackInfo.audioDelayLanguage,
-                                requestedAudio = playbackInfo.requestedAudio
-                            )
-                        )
-                    }
-                },
-                onAutoPlayResolved = { playbackInfo ->
-                    val autoPlayUrl = playbackInfo.url
-                        ?: if (playbackInfo.isTorrent) "torrent://${playbackInfo.infoHash}" else null
-                    autoPlayUrl?.let { url ->
-                        navController.navigate(
-                            Screen.Player.createRoute(
-                                streamUrl = url,
-                                title = playbackInfo.title,
-                                streamName = playbackInfo.streamName,
-                                year = playbackInfo.year,
-                                headers = playbackInfo.headers,
-                                contentId = playbackInfo.contentId,
-                                contentType = playbackInfo.contentType,
-                                contentName = playbackInfo.contentName,
-                                poster = playbackInfo.poster,
-                                backdrop = playbackInfo.backdrop,
-                                logo = playbackInfo.logo,
-                                videoId = playbackInfo.videoId,
-                                season = playbackInfo.season,
-                                episode = playbackInfo.episode,
-                                episodeTitle = playbackInfo.episodeTitle,
-                                bingeGroup = playbackInfo.bingeGroup,
-                                autoPlayNav = true,
-                                returnToDetailOnBack = returnToDetailOnBack,
-                                returnToHomeOnBack = returnToHomeOnBack,
-                                filename = playbackInfo.filename,
-                                videoHash = playbackInfo.videoHash,
-                                videoSize = playbackInfo.videoSize,
-                                startFromBeginning = startFromBeginning,
-                                addonName = playbackInfo.addonName,
-                                addonLogo = playbackInfo.addonLogo,
-                                streamDescription = playbackInfo.streamDescription,
-                                infoHash = playbackInfo.infoHash,
-                                fileIdx = playbackInfo.fileIdx,
-                                sources = playbackInfo.sources,
-                                contentLanguage = playbackInfo.contentLanguage,
-                                profileId = playbackInfo.profileId,
-                                audioDelayMs = playbackInfo.audioDelayMs,
-                                audioDelayLanguage = playbackInfo.audioDelayLanguage,
-                                requestedAudio = playbackInfo.requestedAudio
-                            )
-                        ) {
-                            popUpTo(Screen.Stream.route) { inclusive = true }
-                        }
-                    }
-                }
+                onStreamSelected = { openPlayer(it, autoPlay = false) },
+                onAutoPlayResolved = { openPlayer(it, autoPlay = true) }
             )
         }
 

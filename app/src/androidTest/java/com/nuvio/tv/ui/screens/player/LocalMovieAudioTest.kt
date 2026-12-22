@@ -1,6 +1,7 @@
 package com.nuvio.tv.ui.screens.player
 
 import android.net.Uri
+import android.os.Handler
 import android.os.SystemClock
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.LaunchedEffect
@@ -10,6 +11,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.navArgument
 import com.nuvio.tv.data.local.InternalPlayerEngine
 import androidx.lifecycle.ViewModelProvider
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.NavHostController
 import androidx.test.core.app.ActivityScenario
@@ -21,6 +23,8 @@ import com.nuvio.tv.ui.navigation.NuvioNavHost
 import com.nuvio.tv.ui.navigation.Screen
 import com.nuvio.tv.ui.theme.NuvioTheme
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -33,7 +37,31 @@ class LocalMovieAudioTest {
 
     @Test fun mpvConfirmsSpanishBeforeStarting() = checkPlayback("es", false, mpv = true)
 
-    private fun checkPlayback(language: String, retry: Boolean, mpv: Boolean = false) {
+    @Test fun exitingMovieReturnsSegmentsDeliveredAfterStop() {
+        lateinit var allocator: DefaultAllocator
+        val returned = CountDownLatch(1)
+        checkPlayback("es", false) { vm ->
+            val player = checkNotNull(vm.exoPlayer)
+            allocator = checkNotNull(vm.controller._loadControl).allocator as DefaultAllocator
+            // Model a loader returning its last segment after ExoPlayer resets the buffer.
+            val outstanding = allocator.allocate()
+            player.stop()
+            Handler(player.playbackLooper).post {
+                allocator.release(outstanding)
+                returned.countDown()
+            }
+        }
+        assertTrue("The playback thread must return its segment", returned.await(3, TimeUnit.SECONDS))
+        assertEquals(0, allocator.totalBytesAllocated)
+        assertEquals("The next movie should be able to reuse every segment", 0, allocator.memoryFootprint)
+    }
+
+    private fun checkPlayback(
+        language: String,
+        retry: Boolean,
+        mpv: Boolean = false,
+        onReady: (PlayerViewModel) -> Unit = {}
+    ) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         fun fixture(name: String): String {
             val file = File(instrumentation.targetContext.cacheDir, name)
@@ -92,6 +120,7 @@ class LocalMovieAudioTest {
                     passed = vm.controller.movieAudio == null && state.error == null && if (language == "ja") {
                         vm.controller.userPausedManually && !state.isPlaying && state.audioTracks.isNotEmpty()
                     } else state.isPlaying && selected == "es" && vm.getCurrentStreamUrl() == playable
+                    if (passed) onReady(vm)
                 }
             }
             assertTrue(latest, passed)

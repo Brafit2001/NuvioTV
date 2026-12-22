@@ -45,7 +45,6 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -63,8 +62,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.nuvio.tv.R
 import androidx.tv.material3.Border
-import androidx.tv.material3.Card
-import androidx.tv.material3.CardDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
@@ -105,10 +102,8 @@ fun ContentCard(
     focusedPosterBackdropTrailerMuted: Boolean = true,
     trailerPreviewUrl: String? = null,
     trailerPreviewAudioUrl: String? = null,
-    onRequestTrailerPreview: (MetaPreview) -> Unit = {},
     isWatched: Boolean = false,
     onFocus: (MetaPreview) -> Unit = {},
-    onBackdropExpandedChanged: ((Boolean) -> Unit)? = null,
     expandedDownFocusRequester: FocusRequester? = null,
     expandedUpFocusRequester: FocusRequester? = null,
     onLongPress: (() -> Unit)? = null,
@@ -140,14 +135,6 @@ fun ContentCard(
     var trailerFirstFrameRendered by remember(trailerPreviewUrl) { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    LaunchedEffect(isBackdropExpanded) {
-        onBackdropExpandedChanged?.invoke(isBackdropExpanded)
-    }
-    // The card always tracks live focus so the title marquee can scroll while the card is focused,
-    // even when the backdrop-expand / trailer features (which otherwise drive isFocused) are off.
-    val needsFocusState = true
-    val lastFocusedRef = remember { booleanArrayOf(false) }
-
     val isPlaceholderItem = item.poster == PLACEHOLDER_IMAGE_URL
 
     if (effectiveExpandEnabled && !isPlaceholderItem) {
@@ -174,12 +161,6 @@ fun ContentCard(
                 isBackdropExpanded = true
             }
         }
-    }
-
-    if (focusedPosterBackdropTrailerEnabled) {
-        // Trailer extraction is triggered by ModernHomeContent/ClassicHomeContent
-        // based on actual user focus, not by individual cards becoming visible.
-        // ContentCard only observes trailerPreviewUrl to start playback.
     }
 
     // Only pay the animation cost on the card that is actually focused/expanding.
@@ -300,7 +281,7 @@ fun ContentCard(
         val bgCardColor = NuvioTheme.colors.BackgroundCard
         val backgroundPainter = remember(bgCardColor) { androidx.compose.ui.graphics.painter.ColorPainter(bgCardColor) }
 
-        Card(
+        LightweightCard(
             onClick = {
                 if (longPressTriggered) {
                     longPressTriggered = false
@@ -312,20 +293,13 @@ fun ContentCard(
                 .fillMaxWidth()
                 .onFocusChanged { state ->
                     val focusedNow = state.isFocused
-                    if (needsFocusState) {
-                        if (focusedNow != isFocused) {
-                            isFocused = focusedNow
-                            if (focusedNow) {
-                                interactionNonce++
-                                onFocus(item)
-                            } else {
-                                isBackdropExpanded = false
-                            }
-                        }
-                    } else {
-                        if (focusedNow != lastFocusedRef[0]) {
-                            lastFocusedRef[0] = focusedNow
-                            if (focusedNow) onFocus(item)
+                    if (focusedNow != isFocused) {
+                        isFocused = focusedNow
+                        if (focusedNow) {
+                            if (effectiveExpandEnabled) interactionNonce++
+                            onFocus(item)
+                        } else {
+                            isBackdropExpanded = false
                         }
                     }
                 }
@@ -374,18 +348,13 @@ fun ContentCard(
                 .then(
                     if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier
                 ),
-            shape = CardDefaults.shape(shape = cardShape),
-            colors = CardDefaults.colors(
-                containerColor = Color.Transparent,
-                focusedContainerColor = Color.Transparent
+            shape = cardShape,
+            containerColor = Color.Transparent,
+            focusedBorder = Border(
+                border = NuvioTheme.focusRing.border(posterCardStyle.focusedBorderWidth),
+                shape = cardShape
             ),
-            border = CardDefaults.border(
-                focusedBorder = Border(
-                    border = NuvioTheme.focusRing.border(posterCardStyle.focusedBorderWidth),
-                    shape = cardShape
-                )
-            ),
-            scale = CardDefaults.scale(focusedScale = posterCardStyle.focusedScale)
+            focusedScale = posterCardStyle.focusedScale
         ) {
             Box(
                 modifier = Modifier
@@ -433,7 +402,7 @@ fun ContentCard(
                 val shouldPlayTrailerPreview = isBackdropExpanded &&
                     focusedPosterBackdropTrailerEnabled &&
                     isFocused &&
-                    trailerPreviewUrl != null
+                    !trailerPreviewUrl.isNullOrBlank()
 
                 if (focusedPosterBackdropTrailerEnabled) {
                     LaunchedEffect(shouldPlayTrailerPreview) {
@@ -464,17 +433,16 @@ fun ContentCard(
                             .fillMaxSize()
                             .background(Color.Black)
                     )
-                    TrailerPlayer(
-                        trailerUrl = trailerPreviewUrl,
+                }
+                if (focusedPosterBackdropTrailerEnabled) {
+                    PosterTrailer(
+                        trailerUrl = if (shouldPlayTrailerPreview) trailerPreviewUrl else null,
                         trailerAudioUrl = trailerPreviewAudioUrl,
-                        isPlaying = true,
                         onEnded = {
                             trailerFirstFrameRendered = false
                             isBackdropExpanded = false
                         },
-                        onFirstFrameRendered = {
-                            trailerFirstFrameRendered = true
-                        },
+                        onFirstFrameRendered = { trailerFirstFrameRendered = true },
                         modifier = Modifier.fillMaxSize(),
                         muted = focusedPosterBackdropTrailerMuted
                     )

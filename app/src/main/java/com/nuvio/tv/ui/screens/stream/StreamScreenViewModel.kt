@@ -5,6 +5,8 @@ import android.util.Log
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.MimeTypes
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import com.nuvio.tv.R
 import com.nuvio.tv.core.debrid.DebridStreamPresentation
 import com.nuvio.tv.core.debrid.DirectDebridResolveResult
@@ -35,6 +37,7 @@ import com.nuvio.tv.core.util.parseRuntimeMinutes
 import com.nuvio.tv.core.streams.StreamBadgePresentation
 import com.nuvio.tv.core.streams.YouTubeStreamResolver
 import com.nuvio.tv.data.local.PlayerPreference
+import com.nuvio.tv.data.local.DeviceLocalPlayerPreferences
 import com.nuvio.tv.data.local.PlayerSettings
 import com.nuvio.tv.data.local.PlayerSettingsDataStore
 import com.nuvio.tv.data.local.StreamAutoPlayMode
@@ -103,6 +106,7 @@ class StreamScreenViewModel @Inject constructor(
     private val pluginManager: PluginManager,
     private val metaRepository: MetaRepository,
     private val trackPreferences: TrackPreferenceDataStore,
+    private val devicePlayerPreferences: DeviceLocalPlayerPreferences,
     private val debridSettings: DebridSettingsDataStore,
     private val playerSettingsDataStore: PlayerSettingsDataStore,
     private val streamLinkCacheDataStore: StreamLinkCacheDataStore,
@@ -143,7 +147,6 @@ class StreamScreenViewModel @Inject constructor(
     private var focusPrewarmJob: Job? = null
     private var focusedAudioLanguage: String? = null
     private var latestAudioChoices: List<MovieAudioChoice> = emptyList()
-    private val prewarmedStreamKeys = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     @Volatile
     private var cachedAudioChoices: Pair<List<Stream>, List<MovieAudioChoice>>? = null
     @Volatile
@@ -306,8 +309,8 @@ class StreamScreenViewModel @Inject constructor(
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private suspend fun prewarmCandidateStream(stream: Stream) {
         if (stream.serverTarget != null || stream.youTubeIdToResolve() != null || stream.isExternal()) return
-        val key = stream.getStreamUrl() ?: stream.stableKey()
-        if (!prewarmedStreamKeys.add(key)) return
+        // The resolver and prebuffer already coalesce live requests. A permanent URL
+        // set here would suppress retries after eviction or a change of request headers.
         try {
             if (directDebridResolver.shouldResolveToPlayableStream(stream)) {
                 val result = directDebridResolver.resolve(stream, season, episode)
@@ -327,10 +330,9 @@ class StreamScreenViewModel @Inject constructor(
                 )
             }
         } catch (error: CancellationException) {
-            prewarmedStreamKeys.remove(key)
             throw error
         } catch (_: Exception) {
-            prewarmedStreamKeys.remove(key)
+            // Speculative work must not prevent a normal playback attempt.
         }
     }
 
@@ -340,17 +342,26 @@ class StreamScreenViewModel @Inject constructor(
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    private fun prewarmPlayerRuntimeAsync() {
+    private fun prewarmPlayerRuntimeAsync(engine: InternalPlayerEngine) {
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { latestP2pEnabled = p2pEnabled.first() }
+            // Open both DataStores while sources load. The player still reads the
+            // current values at confirmation, including any last-minute edits.
+            launch { runCatching { devicePlayerPreferences.aspectMode.first() } }
+            launch { runCatching { trackPreferences.resumeAudio(playbackProfileId, videoId) } }
+            if (homePlayback != null) runCatching { latestP2pEnabled = p2pEnabled.first() }
             runCatching { PlayerPlaybackNetworking.playbackHttpClient }
             runCatching {
                 val bridgeLoaded = DoviBridge.isLibraryLoaded
                 DolbyVisionBaseLayerPolicy.resolve(context, bridgeLoaded)
             }
             runCatching {
-                val engine = playerSettingsDataStore.playerSettings.first().internalPlayerEngine
-                if (engine != InternalPlayerEngine.EXOPLAYER) {
+                if (engine == InternalPlayerEngine.EXOPLAYER) {
+                    // Query capabilities off the playback thread while the picker is
+                    // visible. This populates Media3's cache without claiming a decoder.
+                    MediaCodecUtil.warmDecoderInfoCache(MimeTypes.VIDEO_H264, false, false)
+                    MediaCodecUtil.warmDecoderInfoCache(MimeTypes.AUDIO_AAC, false, false)
+                    MediaCodecUtil.warmDecoderInfoCache(MimeTypes.VIDEO_H265, false, false)
+                } else {
                     NuvioMpvSurfaceView.prepareAssets(context)
                 }
             }
@@ -526,9 +537,6 @@ class StreamScreenViewModel @Inject constructor(
             observeStreamBadges()
         }
         loadStreams()
-        if (homePlayback != null) {
-            prewarmPlayerRuntimeAsync()
-        }
     }
 
     /** Home playback fell back to the manual stream list. */
@@ -623,13 +631,10 @@ class StreamScreenViewModel @Inject constructor(
         streamLoadJob = newScope.launch {
             streamLoadCompleted = false
             val playerSettings = playerSettingsDataStore.playerSettings.first()
-            if (homePlayback != null) {
-            // Yield the Home background trailer ExoPlayer & hardware decoder while the user is
-            // picking a language, so PlayerViewModel doesn't block the main thread releasing it
-            // right after the language is clicked.
-            trailerPlayerPool.yield()
-        }
-        if (manualSelection) {
+            if (homePlayback != null || playerSettings.playerPreference == PlayerPreference.INTERNAL) {
+                prewarmPlayerRuntimeAsync(playerSettings.internalPlayerEngine)
+            }
+            if (manualSelection) {
                 directAutoPlayModeInitializedForSession = true
                 directAutoPlayFlowEnabledForSession = false
                 autoPlayHandledForSession = true

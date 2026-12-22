@@ -201,24 +201,24 @@ class StreamRepositoryImpl @Inject constructor(
     private suspend fun captureSourceConfiguration(): StreamSourceConfigurationSnapshot {
         while (true) {
             val profileId = profileManager.activeProfileId.value
-            val addons = addonRepository.getInstalledAddons().first().enabledAddons()
-            val pluginsEnabled = pluginManager.pluginsEnabled.first()
-            val enabledScrapers = if (pluginsEnabled) pluginManager.enabledScrapers.first() else emptyList()
-            val groupPluginsByRepository = pluginsEnabled && pluginManager.groupStreamsByRepository.first()
-            val pluginRepositories = if (groupPluginsByRepository) pluginManager.repositories.first() else emptyList()
-            val debridSettings = debridSettingsDataStore.settings.first()
-
-            if (profileManager.activeProfileId.value != profileId) continue
-
-            return StreamSourceConfigurationSnapshot(
-                profileId = profileId,
-                addons = addons,
-                pluginsEnabled = pluginsEnabled,
-                enabledScrapers = enabledScrapers,
-                groupPluginsByRepository = groupPluginsByRepository,
-                pluginRepositories = pluginRepositories,
-                debridSettings = debridSettings
-            )
+            val snapshot = coroutineScope {
+                val addons = async { addonRepository.getInstalledAddons().first().enabledAddons() }
+                val debridSettings = async { debridSettingsDataStore.settings.first() }
+                val pluginsEnabled = pluginManager.pluginsEnabled.first()
+                val enabledScrapers = if (pluginsEnabled) pluginManager.enabledScrapers.first() else emptyList()
+                val group = pluginsEnabled && pluginManager.groupStreamsByRepository.first()
+                val repositories = if (group) pluginManager.repositories.first() else emptyList()
+                StreamSourceConfigurationSnapshot(
+                    profileId = profileId,
+                    addons = addons.await(),
+                    pluginsEnabled = pluginsEnabled,
+                    enabledScrapers = enabledScrapers,
+                    groupPluginsByRepository = group,
+                    pluginRepositories = repositories,
+                    debridSettings = debridSettings.await()
+                )
+            }
+            if (profileManager.activeProfileId.value == profileId) return snapshot
         }
     }
 

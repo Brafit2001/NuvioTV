@@ -59,29 +59,22 @@ internal class StartupPrebufferDataSource(
 
         val entry = StartupStreamPrebuffer.findEntry(dataSpec.uri.toString(), requestHeaders)
         if (entry != null) {
-            if (dataSpec.position < entry.maxBytes) {
-                val headersReady = entry.awaitHeaders(HEADER_WAIT_TIMEOUT_MS)
-                if (!headersReady && entry.status == StartupStreamPrebuffer.Status.LOADING) {
-                    // Cancel stalled background prewarm so it does not compete with upstream.
-                    entry.cancel()
-                }
-                if (headersReady) {
-                    val canServeFromPrefix = entry.status == StartupStreamPrebuffer.Status.READY ||
-                        (entry.status == StartupStreamPrebuffer.Status.COMPLETE &&
-                            (dataSpec.position < entry.bytesBuffered ||
-                                (entry.totalLength >= 0L && dataSpec.position >= entry.totalLength)))
-                    if (canServeFromPrefix) {
-                        activeEntry = entry
-                        resolvedUriForSession = entry.resolvedUrl?.let(Uri::parse) ?: dataSpec.uri
-                        val lengthToReturn = when {
-                            dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
-                            entry.totalLength != C.LENGTH_UNSET.toLong() ->
-                                (entry.totalLength - dataSpec.position).coerceAtLeast(0L)
-                            else -> C.LENGTH_UNSET.toLong()
-                        }
-                        bytesRemaining = lengthToReturn
-                        return lengthToReturn
+            if (dataSpec.position < entry.maxBytes && entry.awaitHeaders()) {
+                val canServeFromPrefix = entry.status == StartupStreamPrebuffer.Status.READY ||
+                    (entry.status == StartupStreamPrebuffer.Status.COMPLETE &&
+                        (dataSpec.position < entry.bytesBuffered ||
+                            (entry.totalLength >= 0L && dataSpec.position >= entry.totalLength)))
+                if (canServeFromPrefix) {
+                    activeEntry = entry
+                    resolvedUriForSession = entry.resolvedUrl?.let(Uri::parse) ?: dataSpec.uri
+                    val lengthToReturn = when {
+                        dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
+                        entry.totalLength != C.LENGTH_UNSET.toLong() ->
+                            (entry.totalLength - dataSpec.position).coerceAtLeast(0L)
+                        else -> C.LENGTH_UNSET.toLong()
                     }
+                    bytesRemaining = lengthToReturn
+                    return lengthToReturn
                 }
             }
             val resolved = entry.resolvedUrl?.takeIf {
@@ -392,7 +385,6 @@ internal class StartupPrebufferDataSource(
     }
 
     companion object {
-        private const val HEADER_WAIT_TIMEOUT_MS = 1_500L
         private const val BYTE_BUFFER_SCRATCH_BYTES = 64 * 1024
         private val RETRY_ORIGINAL_URL_HTTP_CODES = setOf(401, 403, 404, 410)
     }

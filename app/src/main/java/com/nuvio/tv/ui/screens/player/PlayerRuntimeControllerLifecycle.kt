@@ -108,25 +108,38 @@ internal fun PlayerRuntimeController.releasePlayer(
     mpvStableProgressResetJob?.cancel()
     mpvStableProgressResetJob = null
     releaseMpvPlayer()
+    disposeExoPlayer()
+    currentBitrateAwareLoadControl = null
+    currentParallelChunkOverheadMb = 0
+    ffmpegAudioRenderer = null
+    updateAudioControlAvailability()
+    resetPlaybackTimeline()
+    isReleasingPlayer = false
+}
+
+@OptIn(UnstableApi::class)
+internal fun PlayerRuntimeController.disposeExoPlayer() {
+    val allocator = _loadControl?.allocator
     _exoPlayer?.let { player ->
         runCatching { player.playWhenReady = false }
         runCatching { player.pause() }
         runCatching { player.stop() }
         runCatching { player.clearMediaItems() }
         runCatching { player.clearVideoSurface() }
+        // Release native libass resources (renderer, tracks, fonts) before the player.
         runCatching { player.releaseAssHandlerCompat() }
         runCatching { player.release() }
+    }
+    // ExoPlayer resets the allocator on stop. Segments returned after that reset
+    // remain in the old allocator until trim, so reclaim them once release has drained the player.
+    allocator?.trim()
+    if (allocator != null && NuvioExoPlayerPerformanceHelper.liveAllocator === allocator) {
+        NuvioExoPlayerPerformanceHelper.liveAllocator = null
     }
     _exoPlayer = null
     activeAssVideoEffect = null
     _loadControl = null
-    currentBitrateAwareLoadControl = null
-    currentParallelChunkOverheadMb = 0
-    ffmpegAudioRenderer = null
-    updateAudioControlAvailability()
     playbackSpeedAwareAudioSink = null
-    resetPlaybackTimeline()
-    isReleasingPlayer = false
 }
 
 internal fun PlayerRuntimeController.notifyAudioSessionUpdate(active: Boolean) {

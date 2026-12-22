@@ -1,7 +1,5 @@
 package com.nuvio.tv.ui.screens.home
 
-import com.nuvio.tv.ui.theme.NuvioMotion
-
 import com.nuvio.tv.ui.theme.NuvioTheme
 
 import androidx.compose.animation.core.animateFloatAsState
@@ -22,7 +20,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -46,37 +43,24 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.LayoutDirection
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
-import coil3.request.ImageRequest
-import coil3.request.crossfade
 import com.nuvio.tv.ui.util.LocalRecompositionHighlighterEnabled
 import com.nuvio.tv.ui.util.contentTextDirection
 import com.nuvio.tv.ui.util.recompositionHighlighter
-import coil3.request.transitionFactory
-import com.nuvio.tv.R
-import kotlinx.coroutines.delay
+import com.nuvio.tv.ui.util.heroStatusLabel
 import com.nuvio.tv.ui.components.ImdbRatingSourceLabel
 import com.nuvio.tv.ui.components.TrailerPlayer
 import com.nuvio.tv.ui.components.AutoScrollingText
-import androidx.compose.ui.res.stringResource
-
-private data class ModernHeroSecondaryMeta(
-    val highlightText: String?,
-    val ageRating: String?,
-    val status: String?,
-    val details: List<String>
-)
 
 @Composable
 internal fun ModernHeroScene(
     state: () -> ModernHeroSceneState,
-    isFullScreen: () -> Boolean,
+    isFullScreen: Boolean,
     bgColor: Color,
     modifier: Modifier,
     requestWidthPx: Int,
@@ -99,9 +83,13 @@ internal fun ModernHeroScene(
         requestWidthPx = requestWidthPx,
         requestHeightPx = requestHeightPx
     )
-    val isTrailerPlayingFullScreen = {
-        val s = state()
-        s.fullScreenBackdrop && s.shouldPlayTrailer && s.trailerFirstFrameRendered
+    // The gradients depend only on layout and trailer visibility. Reading the
+    // entire scene from drawWithCache would rebuild them for every focused card.
+    val isTrailerPlayingFullScreen by remember(state) {
+        derivedStateOf {
+            val scene = state()
+            scene.fullScreenBackdrop && scene.shouldPlayTrailer && scene.trailerFirstFrameRendered
+        }
     }
     ModernHeroGradientLayer(
         bgColor = bgColor,
@@ -136,58 +124,29 @@ internal fun ModernHeroMediaLayer(
     )
     val localContext = LocalContext.current
 
-    // Backdrop URL is managed upstream (heroSceneStateLambda freezes it
-    // during rapid nav / scroll). Only update when enrichment is not active
-    val rawBackdrop by remember { derivedStateOf { heroBackdrop() } }
-    val enriching by remember { derivedStateOf { enrichmentActive() } }
-    var displayedBackdrop by remember { mutableStateOf(HeroBackdropState.lastDisplayedUrl ?: heroBackdrop()) }
-    LaunchedEffect(rawBackdrop, enriching) {
-        val target = rawBackdrop ?: return@LaunchedEffect
-        if (enriching || target == displayedBackdrop) return@LaunchedEffect
-        if (displayedBackdrop == null) {
-            displayedBackdrop = target
-        } else {
-            delay(130L)
-            displayedBackdrop = target
-        }
+    // The row already coalesces rapid input. Start the new request immediately and
+    // retain the last successful image until Coil can draw its replacement.
+    val backdrop by remember(heroBackdrop, enrichmentActive) {
+        derivedStateOf { if (enrichmentActive()) null else heroBackdrop() }
     }
-    val imageModel = remember(
-        localContext,
-        displayedBackdrop,
-        requestWidthPx,
-        requestHeightPx
-    ) {
-        displayedBackdrop?.let {
-            ImageRequest.Builder(localContext)
-                .data(it)
-                .memoryCacheKey("hero_${it}_${requestWidthPx}x${requestHeightPx}")
-                .size(width = requestWidthPx, height = requestHeightPx)
-                .build()
+    val imageModel = remember(localContext, backdrop, requestWidthPx, requestHeightPx) {
+        val previous = HeroBackdropState.lastDisplayedUrl
+        (backdrop ?: previous)?.let { url ->
+            heroImageRequest(localContext, url, requestWidthPx, requestHeightPx, previous)
         }
-    }
-    // Keep HeroBackdropState in sync for navigation transitions.
-    LaunchedEffect(displayedBackdrop) {
-        displayedBackdrop?.let { HeroBackdropState.update(it) }
     }
 
     Box(modifier = modifier) {
-        androidx.compose.animation.Crossfade(
-            targetState = imageModel,
-            animationSpec = tween(durationMillis = NuvioMotion.tokens.durations.overlay),
-            label = "heroBackdropCrossfade"
-        ) { model ->
-            AsyncImage(
-                model = model,
-                contentDescription = null,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        alpha = 1f - transitionProgressState.value
-                    },
-                contentScale = ContentScale.Crop,
-                alignment = Alignment.TopEnd
-            )
-        }
+        AsyncImage(
+            model = imageModel,
+            contentDescription = null,
+            onSuccess = { HeroBackdropState.update(it.result.request.data as? String) },
+            modifier = Modifier.fillMaxSize().graphicsLayer {
+                alpha = 1f - transitionProgressState.value
+            },
+            contentScale = ContentScale.Crop,
+            alignment = Alignment.TopEnd
+        )
         if (shouldPlay) {
             val trailerUrlVal = heroTrailerUrl()
             val playbackKeyVal = heroTrailerPlaybackKey()
@@ -217,18 +176,25 @@ internal fun ModernHeroMediaLayer(
 @Composable
 internal fun ModernHeroGradientLayer(
     bgColor: Color,
-    isFullScreen: () -> Boolean,
-    isTrailerPlayingFullScreen: () -> Boolean = { false },
+    isFullScreen: Boolean,
+    isTrailerPlayingFullScreen: Boolean,
     modifier: Modifier
 ) {
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     Box(
         modifier = modifier
             .graphicsLayer {
-                alpha = if (isTrailerPlayingFullScreen()) 0f else 1f
+                alpha = if (isTrailerPlayingFullScreen) 0f else 1f
+                // Cache only the static fades. A new backdrop can then reuse both
+                // full-screen gradients without rasterising them on every scroll.
+                compositingStrategy = if (isFullScreen) {
+                    CompositingStrategy.Offscreen
+                } else {
+                    CompositingStrategy.Auto
+                }
             }
             .drawWithCache {
-                val fullScreen = isFullScreen()
+                val fullScreen = isFullScreen
                 val horizontalFadeEndX = size.width * if (fullScreen) 0.65f else 0.45f
                 val colorStops = if (fullScreen) {
                     arrayOf(
@@ -305,7 +271,6 @@ internal fun ModernHeroGradientLayer(
 @Composable
 internal fun HeroTitleBlock(
     previewProvider: () -> HeroPreview?,
-    enrichmentActive: () -> Boolean = { false },
     portraitMode: Boolean,
     showImdbRatings: Boolean,
     mdbListShowOnHero: Boolean = false,
@@ -314,30 +279,10 @@ internal fun HeroTitleBlock(
     descriptionAutoScrollEnabled: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    // The providers read hero state that is rewritten on every focus move, often with an equal
-    // value. Deriving the pair recomposes this block only when what it shows actually changes.
+    // The parent publishes the title and artwork together after focus settles.
     val latestPreviewProvider = rememberUpdatedState(previewProvider)
-    val latestEnrichmentActive = rememberUpdatedState(enrichmentActive)
-    val displayInputs by remember {
-        derivedStateOf { latestPreviewProvider.value() to latestEnrichmentActive.value() }
-    }
-    val currentPreview = displayInputs.first
-    val isEnriching = displayInputs.second
-    
-    var stablePreview by remember { mutableStateOf<HeroPreview?>(null) }
-
-    LaunchedEffect(Unit) {
-        snapshotFlow { Pair(previewProvider(), enrichmentActive()) }.collect { (p, e) ->
-            if (!e && p != null) {
-                if (stablePreview != p) stablePreview = p
-            } else if (e) {
-                if (stablePreview != null) stablePreview = null
-            }
-        }
-    }
-
-    val displayPreview = if (!isEnriching && currentPreview != null) currentPreview else stablePreview
-    if (displayPreview == null) return
+    val preview by remember { derivedStateOf { latestPreviewProvider.value() } }
+    val displayPreview = preview ?: return
     
     Box(
         modifier = modifier,
@@ -379,18 +324,8 @@ private fun HeroTitleContent(
     val headlineLarge = MaterialTheme.typography.headlineLarge
     val labelMedium = MaterialTheme.typography.labelMedium
     val bodyMedium = MaterialTheme.typography.bodyMedium
-    val logoMaxWidthPx = remember(density) { with(density) { 220.dp.roundToPx() } }
-    val logoHeightPx = remember(density) { with(density) { 100.dp.roundToPx() } }
-
-    val logoModel = remember(context, preview.logo, logoMaxWidthPx, logoHeightPx) {
-        preview.logo?.let {
-            ImageRequest.Builder(context)
-                .data(it)
-                .memoryCacheKey("hero_logo_${it}_${logoMaxWidthPx}x${logoHeightPx}")
-                .crossfade(true)
-                .size(width = logoMaxWidthPx, height = logoHeightPx)
-                .build()
-        }
+    val logoModel = remember(context, preview.logo, density) {
+        preview.logo?.let { heroLogoRequest(context, it, density) }
     }
     // Same idea as in HeroTitleBlock: only a flip of the result should recompose this content.
     val latestTrailerPlaying = rememberUpdatedState(trailerPlaying)
@@ -441,46 +376,10 @@ private fun HeroTitleContent(
             )
         }
 
-        val strStatusEnded = stringResource(if (preview.isSeries) R.string.series_status_ended else R.string.movie_status_ended)
-        val strStatusContinuing = stringResource(if (preview.isSeries) R.string.series_status_continuing else R.string.movie_status_continuing)
-        val strStatusCurrent = stringResource(if (preview.isSeries) R.string.series_status_current else R.string.movie_status_current)
-        val strStatusCancelled = stringResource(if (preview.isSeries) R.string.series_status_cancelled else R.string.movie_status_cancelled)
-        val strStatusReleased = stringResource(if (preview.isSeries) R.string.series_status_released else R.string.movie_status_released)
-        val strStatusPlanned = stringResource(if (preview.isSeries) R.string.series_status_planned else R.string.movie_status_planned)
-        val strStatusRumored = stringResource(if (preview.isSeries) R.string.series_status_rumored else R.string.movie_status_rumored)
-        val strStatusInProduction = stringResource(if (preview.isSeries) R.string.series_status_in_production else R.string.movie_status_in_production)
-        val strStatusPostProduction = stringResource(if (preview.isSeries) R.string.series_status_post_production else R.string.movie_status_post_production)
-        val secondaryMeta = remember(
-            preview.secondaryHighlightText,
-            preview.ageRatingText,
-            preview.statusText,
-            preview.languageText
-        ) {
-            ModernHeroSecondaryMeta(
-                highlightText = preview.secondaryHighlightText?.trim()?.takeIf { it.isNotBlank() },
-                ageRating = preview.ageRatingText?.trim()?.takeIf { it.isNotBlank() },
-                status = when (preview.statusText?.trim()?.lowercase()) {
-                    "ended" -> strStatusEnded.uppercase()
-                    "continuing", "returning series" -> strStatusContinuing.uppercase()
-                    "current" -> strStatusCurrent.uppercase()
-                    "cancelled", "canceled" -> strStatusCancelled.uppercase()
-                    "released" -> strStatusReleased.uppercase()
-                    "planned" -> strStatusPlanned.uppercase()
-                    "rumored" -> strStatusRumored.uppercase()
-                    "in production" -> strStatusInProduction.uppercase()
-                    "post production" -> strStatusPostProduction.uppercase()
-                    else -> preview.statusText?.trim()?.takeIf { it.isNotBlank() }?.uppercase()
-                },
-                details = buildList {
-                    preview.languageText?.trim()?.takeIf { it.isNotBlank() }?.let(::add)
-                }
-            )
-        }
-
-        val secondaryHighlightText = secondaryMeta.highlightText
-        val ageRatingBadge = secondaryMeta.ageRating
-        val statusBadge = secondaryMeta.status
-        val secondaryDetails = secondaryMeta.details
+        val secondaryHighlightText = preview.secondaryHighlightText?.trim()?.takeIf { it.isNotEmpty() }
+        val ageRatingBadge = preview.ageRatingText?.trim()?.takeIf { it.isNotEmpty() }
+        val statusBadge = heroStatusLabel(preview.statusText, preview.isSeries)
+        val language = preview.languageText?.trim()?.takeIf { it.isNotEmpty() }
         val hasSecondaryBadge = ageRatingBadge != null || statusBadge != null
         val hasImdbRatingForLayout = !preview.imdbText.isNullOrBlank()
         val hasMdbListRatings = mdbListShowOnHero && preview.mdbListRatings != null && !preview.mdbListRatings.isEmpty()
@@ -571,7 +470,7 @@ private fun HeroTitleContent(
             }
         }
 
-        if (secondaryHighlightText != null || ageRatingBadge != null || reserveImdbInSecondary || statusBadge != null || secondaryDetails.isNotEmpty() || hasMdbListRatings) {
+        if (secondaryHighlightText != null || ageRatingBadge != null || reserveImdbInSecondary || statusBadge != null || language != null || hasMdbListRatings) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -580,7 +479,7 @@ private fun HeroTitleContent(
                 horizontalArrangement = Arrangement.spacedBy(metaSpacing)
             ) {
                 val semiBoldLabelMedium = remember(labelMedium) { labelMedium.copy(fontWeight = FontWeight.SemiBold) }
-        secondaryHighlightText?.let { text ->
+                secondaryHighlightText?.let { text ->
                     Text(
                         text = text,
                         style = semiBoldLabelMedium,
@@ -589,10 +488,10 @@ private fun HeroTitleContent(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                if (secondaryHighlightText != null && (hasSecondaryBadge || reserveImdbInSecondary || secondaryDetails.isNotEmpty() || hasMdbListRatings)) {
+                if (secondaryHighlightText != null && (hasSecondaryBadge || reserveImdbInSecondary || language != null || hasMdbListRatings)) {
                     HeroMetaDivider(
                         scale = metaScale,
-                        visible = hasSecondaryBadge || showImdbInSecondary || secondaryDetails.isNotEmpty() || hasMdbListRatings
+                        visible = hasSecondaryBadge || showImdbInSecondary || language != null || hasMdbListRatings
                     )
                 }
                 if (ageRatingBadge != null && statusBadge != null) {
@@ -618,10 +517,10 @@ private fun HeroTitleContent(
                         )
                     }
                 }
-                if ((ageRatingBadge != null || statusBadge != null) && (reserveImdbInSecondary || secondaryDetails.isNotEmpty() || hasMdbListRatings)) {
+                if ((ageRatingBadge != null || statusBadge != null) && (reserveImdbInSecondary || language != null || hasMdbListRatings)) {
                     HeroMetaDivider(
                         scale = metaScale,
-                        visible = showImdbInSecondary || secondaryDetails.isNotEmpty() || hasMdbListRatings
+                        visible = showImdbInSecondary || language != null || hasMdbListRatings
                     )
                 }
                 if (reserveImdbInSecondary) {
@@ -634,13 +533,13 @@ private fun HeroTitleContent(
                         visible = showImdbInSecondary
                     )
                 }
-                if (reserveImdbInSecondary && secondaryDetails.isNotEmpty()) {
+                if (reserveImdbInSecondary && language != null) {
                     HeroMetaDivider(
                         scale = metaScale,
                         visible = showImdbInSecondary
                     )
                 }
-                secondaryDetails.forEachIndexed { index, value ->
+                language?.let { value ->
                     Text(
                         text = value,
                         style = labelMedium,
@@ -648,16 +547,13 @@ private fun HeroTitleContent(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (index < secondaryDetails.lastIndex) {
-                        HeroMetaDivider(metaScale)
-                    }
                 }
                 // MDBList ratings inline after other secondary meta.
                 if (showImdbRatings && hasMdbListRatings) {
                     // Divider before MDBList ratings is already handled by the
                     // badge/IMDb/details divider logic above — only add one
                     // when IMDb or details were the last visible element.
-                    if (showImdbInSecondary || secondaryDetails.isNotEmpty()) {
+                    if (showImdbInSecondary || language != null) {
                         HeroMetaDivider(metaScale)
                     }
                     com.nuvio.tv.ui.components.MDBListRatingsRow(

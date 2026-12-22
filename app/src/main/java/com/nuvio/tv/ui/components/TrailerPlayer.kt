@@ -10,12 +10,15 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
@@ -23,6 +26,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -43,6 +47,49 @@ import android.view.LayoutInflater
 import android.view.TextureView
 import com.nuvio.tv.R
 import kotlinx.coroutines.delay
+
+/** Pause and hide immediately, then detach the TextureView after the focus change is drawn. */
+@Composable
+internal fun PosterTrailer(
+    trailerUrl: String?,
+    trailerAudioUrl: String?,
+    muted: Boolean,
+    onEnded: () -> Unit,
+    onFirstFrameRendered: () -> Unit,
+    modifier: Modifier = Modifier,
+    cropToFill: Boolean = false,
+    overscanZoom: Float = 1f
+) {
+    var retained by remember { mutableStateOf<Pair<String, String?>?>(null) }
+    val visible = !trailerUrl.isNullOrBlank()
+    val source = if (visible) {
+        val current = remember(trailerUrl, trailerAudioUrl) { trailerUrl to trailerAudioUrl }
+        SideEffect { retained = current }
+        current
+    } else {
+        val last = retained ?: return
+        // Leaving this branch cancels the pending detach if focus comes straight back.
+        LaunchedEffect(Unit) {
+            repeat(2) { withFrameNanos {} }
+            retained = null
+        }
+        last
+    }
+    key(source.first) {
+        TrailerPlayer(
+            trailerUrl = source.first,
+            trailerAudioUrl = source.second,
+            isPlaying = true,
+            isPaused = !visible,
+            muted = muted,
+            onEnded = { if (visible) onEnded() },
+            onFirstFrameRendered = { if (visible) onFirstFrameRendered() },
+            cropToFill = cropToFill,
+            overscanZoom = overscanZoom,
+            modifier = modifier.graphicsLayer { alpha = if (visible) 1f else 0f }
+        )
+    }
+}
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
@@ -71,8 +118,7 @@ fun TrailerPlayer(
     val lifecycleOwner = LocalLifecycleOwner.current
     val activityLifecycleOwner = remember(context) { context as? androidx.lifecycle.LifecycleOwner ?: lifecycleOwner }
     val currentIsPlaying by rememberUpdatedState(isPlaying)
-    val currentTrailerUrl by rememberUpdatedState(trailerUrl)
-    val currentTrailerAudioUrl by rememberUpdatedState(trailerAudioUrl)
+    val currentIsPaused by rememberUpdatedState(isPaused)
     val currentOnEnded by rememberUpdatedState(onEnded)
     val currentOnError by rememberUpdatedState(onError)
     val currentOnFirstFrameRendered by rememberUpdatedState(onFirstFrameRendered)
@@ -95,6 +141,7 @@ fun TrailerPlayer(
 
     // Resolve pool: explicit parameter > CompositionLocal
     val resolvedPool = trailerPlayerPool ?: LocalTrailerPlayerPool.current
+    val playbackOwner = remember(resolvedPool) { Any() }
 
     // Use the shared pool instance instead of creating a new ExoPlayer per focus.
     // The pool keeps one ExoPlayer alive across poster focus changes, eliminating
@@ -119,39 +166,31 @@ fun TrailerPlayer(
         }
     }
 
-    LaunchedEffect(isPlaying, trailerUrl, trailerAudioUrl, muted, trailerPlayer) {
+    LaunchedEffect(activityLifecycleOwner, isPlaying, trailerUrl, trailerAudioUrl, trailerPlayer) {
         val player = trailerPlayer ?: return@LaunchedEffect
-        player.volume = if (muted) 0f else 1f
         if (isPlaying && trailerUrl != null) {
-            hasRenderedFirstFrame = false
-            if (!trailerAudioUrl.isNullOrBlank()) {
-                val mediaSourceFactory = DefaultMediaSourceFactory(YoutubeChunkedDataSourceFactory())
-                val videoSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(trailerUrl))
-                val audioSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(trailerAudioUrl))
-                player.setMediaSource(MergingMediaSource(videoSource, audioSource))
-            } else {
-                player.setMediaItem(MediaItem.fromUri(trailerUrl))
+            // Attaching a lifecycle observer to an already resumed TV delivers ON_RESUME
+            // immediately. Use one preparation path for both initial playback and returning.
+            activityLifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                resolvedPool?.claimPlayback(playbackOwner)
+                hasRenderedFirstFrame = false
+                if (!trailerAudioUrl.isNullOrBlank()) {
+                    val mediaSourceFactory = DefaultMediaSourceFactory(YoutubeChunkedDataSourceFactory())
+                    val videoSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(trailerUrl))
+                    val audioSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(trailerAudioUrl))
+                    player.setMediaSource(MergingMediaSource(videoSource, audioSource))
+                } else {
+                    player.setMediaItem(MediaItem.fromUri(trailerUrl))
+                }
+                player.prepare()
+                player.playWhenReady = !currentIsPaused
             }
-            player.prepare()
-            player.playWhenReady = true
         } else {
             hasRenderedFirstFrame = false
-            player.playWhenReady = false
+            if (resolvedPool?.ownsPlayback(playbackOwner) == true) player.playWhenReady = false
             // Defer heavy stop and clear until focus settling/collapse has finished
             delay(150)
-            if (!isPlaying) {
-                player.stop()
-                player.clearMediaItems()
-            }
-        }
-    }
-
-    LaunchedEffect(trailerPlayer, cropToFill) {
-        val player = trailerPlayer ?: return@LaunchedEffect
-        player.videoScalingMode = if (cropToFill) {
-            C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
-        } else {
-            C.VIDEO_SCALING_MODE_SCALE_TO_FIT
+            resolvedPool?.stopIfCurrent(playbackOwner)
         }
     }
 
@@ -178,8 +217,10 @@ fun TrailerPlayer(
 
     LaunchedEffect(isPaused, trailerPlayer) {
         val player = trailerPlayer ?: return@LaunchedEffect
-        if (!isPlaying) return@LaunchedEffect
-        player.playWhenReady = !isPaused
+        if (!isPlaying || !activityLifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            return@LaunchedEffect
+        }
+        if (resolvedPool?.ownsPlayback(playbackOwner) == true) player.playWhenReady = !isPaused
     }
 
     LaunchedEffect(seekRequestToken, seekDeltaMs, trailerPlayer) {
@@ -228,32 +269,8 @@ fun TrailerPlayer(
             }
         }
         val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_RESUME -> {
-                    if (currentIsPlaying && !currentTrailerUrl.isNullOrBlank()) {
-                        if (player.currentMediaItem == null) {
-                            if (!currentTrailerAudioUrl.isNullOrBlank()) {
-                                val mediaSourceFactory = DefaultMediaSourceFactory(YoutubeChunkedDataSourceFactory())
-                                val videoSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(currentTrailerUrl!!))
-                                val audioSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(currentTrailerAudioUrl!!))
-                                player.setMediaSource(MergingMediaSource(videoSource, audioSource))
-                            } else {
-                                player.setMediaItem(MediaItem.fromUri(currentTrailerUrl!!))
-                            }
-                            player.prepare()
-                        }
-                        player.playWhenReady = true
-                    }
-                }
-                Lifecycle.Event.ON_PAUSE,
-                Lifecycle.Event.ON_STOP -> {
-                    player.playWhenReady = false
-                    player.pause()
-                    player.stop()
-                    player.clearMediaItems()
-                }
-                // Do NOT release on destroy — the pool owns the lifecycle.
-                else -> Unit
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                resolvedPool?.stopIfCurrent(playbackOwner)
             }
         }
         player.addListener(listener)
@@ -262,7 +279,7 @@ fun TrailerPlayer(
             runCatching { activityLifecycleOwner.lifecycle.removeObserver(observer) }
             runCatching { player.removeListener(listener) }
             // Only stop — never release. The pool manages the ExoPlayer lifecycle.
-            resolvedPool?.stop()
+            resolvedPool?.stopIfCurrent(playbackOwner)
         }
     }
 

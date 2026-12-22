@@ -18,7 +18,9 @@ import com.nuvio.tv.domain.model.HomeLayout
 import com.nuvio.tv.domain.model.Meta
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.TmdbSettings
+import com.nuvio.tv.domain.model.isCatalogPlaceholderId
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -27,30 +29,11 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-
-private data class CoreLayoutPrefs(
-    val layout: HomeLayout,
-    val heroCatalogKeys: List<String>,
-    val heroSectionEnabled: Boolean,
-    val posterLabelsEnabled: Boolean,
-    val catalogAddonNameEnabled: Boolean,
-    val catalogTypeSuffixEnabled: Boolean,
-    val classicFocusGradientEnabled: Boolean,
-    val hideUnreleasedContent: Boolean,
-    val showFullReleaseDate: Boolean
-)
-
-private data class FocusedBackdropPrefs(
-    val expandEnabled: Boolean,
-    val expandDelaySeconds: Int,
-    val trailerEnabled: Boolean,
-    val trailerMuted: Boolean,
-    val trailerPlaybackTarget: FocusedPosterTrailerPlaybackTarget
-)
 
 private data class LayoutUiPrefs(
     val layout: HomeLayout,
@@ -78,130 +61,41 @@ private data class LayoutUiPrefs(
     val posterCardCornerRadiusDp: Int
 )
 
-private data class ModernLayoutPrefs(
-    val landscapePosters: Boolean,
-    val fullScreenBackdrop: Boolean,
-    val homeImdbRatingsVisibility: HomeImdbRatingsVisibility,
-    val alwaysShowLandscapeClearlogo: Boolean,
-    val detailImdbRatingsVisibility: DetailImdbRatingsVisibility = DetailImdbRatingsVisibility.SHOW_ALL,
-)
-
-@OptIn(FlowPreview::class)
+@OptIn(ExperimentalCoroutinesApi::class)
 internal fun HomeViewModel.observeLayoutPreferencesPipeline() {
-    val coreLayoutPrefsFlow = combine(
-        combine(
-            layoutPreferenceDataStore.selectedLayout,
-            layoutPreferenceDataStore.heroCatalogSelections,
-            layoutPreferenceDataStore.heroSectionEnabled,
-            layoutPreferenceDataStore.posterLabelsEnabled,
-            layoutPreferenceDataStore.catalogAddonNameEnabled
-        ) { layout, heroCatalogKeys, heroSectionEnabled, posterLabelsEnabled, catalogAddonNameEnabled ->
-            CoreLayoutPrefs(
-                layout = layout,
-                heroCatalogKeys = heroCatalogKeys,
-                heroSectionEnabled = heroSectionEnabled,
-                posterLabelsEnabled = posterLabelsEnabled,
-                catalogAddonNameEnabled = catalogAddonNameEnabled,
-                catalogTypeSuffixEnabled = true,
-                classicFocusGradientEnabled = false,
-                hideUnreleasedContent = false,
-                showFullReleaseDate = true
-            )
-        },
-        layoutPreferenceDataStore.catalogTypeSuffixEnabled,
-        layoutPreferenceDataStore.hideUnreleasedContent,
-        layoutPreferenceDataStore.showFullReleaseDate,
-        layoutPreferenceDataStore.classicFocusGradientEnabled
-    ) { corePrefs, catalogTypeSuffixEnabled, hideUnreleasedContent, showFullReleaseDate, classicFocusGradientEnabled ->
-        corePrefs.copy(
-            catalogTypeSuffixEnabled = catalogTypeSuffixEnabled,
-            classicFocusGradientEnabled = classicFocusGradientEnabled,
-            hideUnreleasedContent = hideUnreleasedContent,
-            showFullReleaseDate = showFullReleaseDate
-        )
-    }
-
-    val focusedBackdropPrefsFlow = combine(
-        layoutPreferenceDataStore.focusedPosterBackdropExpandEnabled,
-        layoutPreferenceDataStore.focusedPosterBackdropExpandDelaySeconds,
-        layoutPreferenceDataStore.focusedPosterBackdropTrailerEnabled,
-        layoutPreferenceDataStore.focusedPosterBackdropTrailerMuted,
-        layoutPreferenceDataStore.focusedPosterBackdropTrailerPlaybackTarget
-    ) { expandEnabled, expandDelaySeconds, trailerEnabled, trailerMuted, trailerPlaybackTarget ->
-        FocusedBackdropPrefs(
-            expandEnabled = expandEnabled,
-            expandDelaySeconds = expandDelaySeconds,
-            trailerEnabled = trailerEnabled,
-            trailerMuted = trailerMuted,
-            trailerPlaybackTarget = trailerPlaybackTarget
-        )
-    }
-
-    val modernLayoutPrefsFlow = combine(
-        layoutPreferenceDataStore.modernLandscapePostersEnabled,
-        layoutPreferenceDataStore.modernHeroFullScreenBackdropEnabled,
-        layoutPreferenceDataStore.homeImdbRatingsVisibility,
-        layoutPreferenceDataStore.alwaysShowLandscapeClearlogo,
-        layoutPreferenceDataStore.detailImdbRatingsVisibility
-    ) { landscapePosters, fullScreenBackdrop, homeImdbRatingsVisibility, alwaysShowLandscapeClearlogo, detailImdbRatingsVisibility ->
-        ModernLayoutPrefs(
-            landscapePosters = landscapePosters,
-            fullScreenBackdrop = fullScreenBackdrop,
-            homeImdbRatingsVisibility = homeImdbRatingsVisibility,
-            alwaysShowLandscapeClearlogo = alwaysShowLandscapeClearlogo,
-            detailImdbRatingsVisibility = detailImdbRatingsVisibility,
-        )
-    }
-
-    val baseLayoutUiPrefsFlow = combine(
-        coreLayoutPrefsFlow,
-        focusedBackdropPrefsFlow,
-        layoutPreferenceDataStore.posterCardWidthDp,
-        layoutPreferenceDataStore.posterCardHeightDp,
-        layoutPreferenceDataStore.posterCardCornerRadiusDp
-    ) { corePrefs, focusedBackdropPrefs, posterCardWidthDp, posterCardHeightDp, posterCardCornerRadiusDp ->
-        LayoutUiPrefs(
-            layout = corePrefs.layout,
-            heroCatalogKeys = corePrefs.heroCatalogKeys,
-            heroSectionEnabled = corePrefs.heroSectionEnabled,
-            posterLabelsEnabled = corePrefs.posterLabelsEnabled,
-            catalogAddonNameEnabled = corePrefs.catalogAddonNameEnabled,
-            catalogTypeSuffixEnabled = corePrefs.catalogTypeSuffixEnabled,
-            classicFocusGradientEnabled = corePrefs.classicFocusGradientEnabled,
-            hideUnreleasedContent = corePrefs.hideUnreleasedContent,
-            showFullReleaseDate = corePrefs.showFullReleaseDate,
-            modernLandscapePostersEnabled = false,
-            modernHeroFullScreenBackdropEnabled = false,
-            homeImdbRatingsVisibility = HomeImdbRatingsVisibility.SHOW_ALL,
-            focusedBackdropExpandEnabled = focusedBackdropPrefs.expandEnabled,
-            focusedBackdropExpandDelaySeconds = focusedBackdropPrefs.expandDelaySeconds,
-            focusedBackdropTrailerEnabled = focusedBackdropPrefs.trailerEnabled &&
-                AppFeaturePolicy.inAppTrailerPlaybackEnabled,
-            focusedBackdropTrailerMuted = focusedBackdropPrefs.trailerMuted,
-            focusedBackdropTrailerPlaybackTarget = focusedBackdropPrefs.trailerPlaybackTarget,
-            posterCardWidthDp = posterCardWidthDp,
-            posterCardHeightDp = posterCardHeightDp,
-            posterCardCornerRadiusDp = posterCardCornerRadiusDp
-        )
-    }
-
     viewModelScope.launch {
-        combine(
-            baseLayoutUiPrefsFlow,
-            modernLayoutPrefsFlow,
-            layoutPreferenceDataStore.heroDescriptionAutoScrollEnabled
-        ) { basePrefs, modernPrefs, heroDescriptionAutoScrollEnabled ->
-            basePrefs.copy(
-                modernLandscapePostersEnabled = modernPrefs.landscapePosters,
-                modernHeroFullScreenBackdropEnabled = modernPrefs.fullScreenBackdrop,
-                homeImdbRatingsVisibility = modernPrefs.homeImdbRatingsVisibility,
-                alwaysShowLandscapeClearlogo = modernPrefs.alwaysShowLandscapeClearlogo,
-                detailImdbRatingsVisibility = modernPrefs.detailImdbRatingsVisibility,
-                heroDescriptionAutoScrollEnabled = heroDescriptionAutoScrollEnabled,
-            )
+        profileManager.activeProfileId.flatMapLatest { profileId ->
+            // Cancel pending edits and reset readiness before reading the new profile.
+            _uiState.update { it.copy(layoutPreferencesReady = false) }
+            layoutPreferenceDataStore.observeLayout(profileId) { settings ->
+                LayoutUiPrefs(
+                    layout = settings.selectedLayout,
+                    heroCatalogKeys = settings.heroCatalogSelections,
+                    heroSectionEnabled = settings.heroSectionEnabled,
+                    posterLabelsEnabled = settings.posterLabelsEnabled,
+                    catalogAddonNameEnabled = settings.catalogAddonNameEnabled,
+                    catalogTypeSuffixEnabled = settings.catalogTypeSuffixEnabled,
+                    classicFocusGradientEnabled = settings.classicFocusGradientEnabled,
+                    hideUnreleasedContent = settings.hideUnreleasedContent,
+                    showFullReleaseDate = settings.showFullReleaseDate,
+                    modernLandscapePostersEnabled = settings.modernLandscapePostersEnabled,
+                    alwaysShowLandscapeClearlogo = settings.alwaysShowLandscapeClearlogo,
+                    heroDescriptionAutoScrollEnabled = settings.heroDescriptionAutoScrollEnabled,
+                    modernHeroFullScreenBackdropEnabled = settings.modernHeroFullScreenBackdropEnabled,
+                    homeImdbRatingsVisibility = settings.homeImdbRatingsVisibility,
+                    detailImdbRatingsVisibility = settings.detailImdbRatingsVisibility,
+                    focusedBackdropExpandEnabled = settings.focusedPosterBackdropExpandEnabled,
+                    focusedBackdropExpandDelaySeconds = settings.focusedPosterBackdropExpandDelaySeconds,
+                    focusedBackdropTrailerEnabled = settings.focusedPosterBackdropTrailerEnabled &&
+                        AppFeaturePolicy.inAppTrailerPlaybackEnabled,
+                    focusedBackdropTrailerMuted = settings.focusedPosterBackdropTrailerMuted,
+                    focusedBackdropTrailerPlaybackTarget = settings.focusedPosterBackdropTrailerPlaybackTarget,
+                    posterCardWidthDp = settings.posterCardWidthDp,
+                    posterCardHeightDp = settings.posterCardHeightDp,
+                    posterCardCornerRadiusDp = settings.posterCardCornerRadiusDp,
+                )
+            }.debounceUpdates(300)
         }
-            .distinctUntilChanged()
-            .debounce(300)
             .collectLatest { prefs ->
                 val effectivePosterLabelsEnabled = if (prefs.layout == HomeLayout.MODERN) {
                     false
@@ -218,14 +112,7 @@ internal fun HomeViewModel.observeLayoutPreferencesPipeline() {
                         previousState.posterCardWidthDp != prefs.posterCardWidthDp ||
                         previousState.homeImdbRatingsVisibility != prefs.homeImdbRatingsVisibility
                 currentHeroCatalogKeys = prefs.heroCatalogKeys
-                // Reset focus state when layout changes so the outgoing
-                // layout's onDispose doesn't poison the incoming layout
-                // (e.g., Modern dispose saves hasSavedFocus=true right
-                // before Classic composes, preventing hero initial focus).
                 if (previousState.layoutPreferencesReady && previousState.homeLayout != prefs.layout) {
-                    // Suppress the outgoing layout's onDispose from saving
-                    // stale focus state before the incoming layout composes.
-                    suppressFocusSave = true
                     clearFocusState()
                 }
                 _uiState.update {
@@ -265,7 +152,7 @@ internal fun HomeViewModel.observeLayoutPreferencesPipeline() {
                     // When hero catalog keys change, load any hero catalogs
                     // not yet in catalogsMap (e.g., after startup race or
                     // when user changes hero selection in settings).
-                    if (heroKeysChanged && prefs.heroCatalogKeys.isNotEmpty()) {
+                    if (previousState.layoutPreferencesReady && heroKeysChanged && prefs.heroCatalogKeys.isNotEmpty()) {
                         loadHeroCatalogsPipeline()
                     } else {
                         scheduleUpdateCatalogRows()
@@ -288,106 +175,132 @@ private data class ContinueWatchingPosterOverlay(
     val upcomingItems: List<ContinueWatchingItem>,
 )
 
-@OptIn(FlowPreview::class)
 internal fun HomeViewModel.observeModernHomePresentationPipeline() {
     viewModelScope.launch {
-        // Poster URLs are resolved only when the list or the pattern changes.
-        // uiState also emits on focus and catalog updates; resolving there
-        // reran placeholder replacement for every row on each scroll step.
-        val posterOverlay = uiState
-            .map { state ->
-                ContinueWatchingPosterInput(
-                    enabled = state.continueWatchingEnabled,
-                    pattern = state.customPosterUrlPattern,
-                    screens = state.customPosterEnabledScreens,
-                    continueWatchingItems = state.continueWatchingItems,
-                    upcomingItems = state.upcomingItems,
-                )
-            }
+        uiState.map { it.layoutPreferencesReady && it.homeLayout == HomeLayout.MODERN }
             .distinctUntilChanged()
-            .map { input ->
-                if (!input.enabled) {
-                    ContinueWatchingPosterOverlay(emptyList(), emptyList())
+            .collectLatest { modern ->
+                if (modern) {
+                    collectModernHomePresentation()
                 } else {
-                    val pattern = patternForScreen(
-                        input.pattern,
-                        CustomPosterScreen.CONTINUE_WATCHING,
-                        input.screens,
-                    )
-                    ContinueWatchingPosterOverlay(
-                        continueWatchingItems = input.continueWatchingItems.withCustomPosterUrls(pattern),
-                        upcomingItems = input.upcomingItems.withCustomPosterUrls(pattern),
-                    )
-                }
-            }
-            .distinctUntilChanged()
-
-        combine(uiState, _currentLocaleTag, posterOverlay) { state, localeTag, overlay ->
-                ModernHomePresentationInput(
-                    homeRows = state.homeRows,
-                    catalogRows = state.catalogRows,
-                    continueWatchingItems = overlay.continueWatchingItems,
-                    upcomingItems = overlay.upcomingItems,
-                    useLandscapePosters = state.modernLandscapePostersEnabled,
-                    showCatalogTypeSuffix = state.catalogTypeSuffixEnabled,
-                    showFullReleaseDate = state.showFullReleaseDate,
-                    showImdbRatings = state.homeImdbRatingsVisibility.showRatings,
-                    detailImdbRatingsVisibility = state.detailImdbRatingsVisibility,
-                    localeTag = localeTag
-                )
-            }
-            // Compare by row structure only (keys + item counts), not by
-            // item content.  TMDB/meta enrichment changes item fields but
-            // not the row structure — the hero section reads enriched data
-            // via lastEnrichedPreview instead.
-            .distinctUntilChanged { old, new ->
-                old.homeRows === new.homeRows
-                    && old.continueWatchingItems == new.continueWatchingItems
-                    && old.upcomingItems == new.upcomingItems
-                    && old.useLandscapePosters == new.useLandscapePosters
-                    && old.showCatalogTypeSuffix == new.showCatalogTypeSuffix
-                    && old.showFullReleaseDate == new.showFullReleaseDate
-                    && old.showImdbRatings == new.showImdbRatings
-                    && old.localeTag == new.localeTag
-                    && old.catalogRows.size == new.catalogRows.size
-            }
-            .debounce {
-                // Use a longer debounce while catalogs are still loading to
-                // avoid repeated expensive presentation builds during the
-                // initial burst of catalog arrivals.
-                if (catalogsLoadInProgress) 300L else 80L
-            }
-            .collectLatest { input ->
-                val shouldWarmStart = _modernHomePresentation.value.rows.list.isEmpty()
-                val visibleCatalogRowCount = input.catalogRows.count { it.items.isNotEmpty() }
-                val warmStartCatalogRowCount = if (input.continueWatchingItems.isNotEmpty()) 2 else 3
-
-                if (shouldWarmStart && visibleCatalogRowCount > warmStartCatalogRowCount) {
-                    val warmStartPresentation = withContext(Dispatchers.Default) {
-                        buildModernHomePresentation(
-                            input = input,
-                            cache = modernCarouselRowBuildCache,
-                            context = appContext,
-                            maxCatalogRows = warmStartCatalogRowCount
-                        )
-                    }
-                    if (_modernHomePresentation.value != warmStartPresentation) {
-                        _modernHomePresentation.value = warmStartPresentation
-                    }
-                }
-
-                val presentation = withContext(Dispatchers.Default) {
-                    buildModernHomePresentation(
-                        input = input,
-                        cache = modernCarouselRowBuildCache,
-                        context = appContext
-                    )
-                }
-                if (_modernHomePresentation.value != presentation) {
-                    _modernHomePresentation.value = presentation
+                    _modernHomePresentation.value = ModernHomePresentationState()
                 }
             }
     }
+}
+
+@OptIn(FlowPreview::class)
+private suspend fun HomeViewModel.collectModernHomePresentation() {
+    // The row and item caches are released when the user changes layout.
+    val modernCarouselRowBuildCache = ModernCarouselRowBuildCache()
+    // Poster URLs are resolved only when the list or the pattern changes.
+    // uiState also emits on focus and catalog updates; resolving there
+    // reran placeholder replacement for every row on each scroll step.
+    val posterOverlay = uiState
+        .map { state ->
+            ContinueWatchingPosterInput(
+                enabled = state.continueWatchingEnabled,
+                pattern = state.customPosterUrlPattern,
+                screens = state.customPosterEnabledScreens,
+                continueWatchingItems = state.continueWatchingItems,
+                upcomingItems = state.upcomingItems,
+            )
+        }
+        .distinctUntilChanged()
+        .map { input ->
+            if (!input.enabled) {
+                ContinueWatchingPosterOverlay(emptyList(), emptyList())
+            } else {
+                val pattern = patternForScreen(
+                    input.pattern,
+                    CustomPosterScreen.CONTINUE_WATCHING,
+                    input.screens,
+                )
+                ContinueWatchingPosterOverlay(
+                    continueWatchingItems = input.continueWatchingItems.withCustomPosterUrls(pattern),
+                    upcomingItems = input.upcomingItems.withCustomPosterUrls(pattern),
+                )
+            }
+        }
+        .distinctUntilChanged()
+
+    combine(uiState, _currentLocaleTag, posterOverlay) { state, localeTag, overlay ->
+        ModernHomePresentationInput(
+            homeRows = state.homeRows,
+            catalogRows = state.catalogRows,
+            continueWatchingItems = overlay.continueWatchingItems,
+            upcomingItems = overlay.upcomingItems,
+            useLandscapePosters = state.modernLandscapePostersEnabled,
+            showCatalogTypeSuffix = state.catalogTypeSuffixEnabled,
+            showFullReleaseDate = state.showFullReleaseDate,
+            showImdbRatings = state.homeImdbRatingsVisibility.showRatings,
+            detailImdbRatingsVisibility = state.detailImdbRatingsVisibility,
+            localeTag = localeTag
+        )
+    }
+        // Compare by row structure only (keys + item counts), not by
+        // item content.  TMDB/meta enrichment changes item fields but
+        // not the row structure — the hero section reads enriched data
+        // via lastEnrichedPreview instead.
+        .distinctUntilChanged { old, new ->
+            old.homeRows === new.homeRows
+                && old.continueWatchingItems == new.continueWatchingItems
+                && old.upcomingItems == new.upcomingItems
+                && old.useLandscapePosters == new.useLandscapePosters
+                && old.showCatalogTypeSuffix == new.showCatalogTypeSuffix
+                && old.showFullReleaseDate == new.showFullReleaseDate
+                && old.showImdbRatings == new.showImdbRatings
+                && old.localeTag == new.localeTag
+                && old.catalogRows.size == new.catalogRows.size
+        }
+        .debounce { input ->
+            // Placeholders can arrive before the first usable row. They must not
+            // consume the fast path or keep an already loaded catalog off screen.
+            val shown = _modernHomePresentation.value.rows.list
+            val firstCatalog = shown.none { it.catalogId != null && !it.showsPlaceholderShimmer() } &&
+                input.catalogRows.any { it.items.isNotEmpty() }
+            val firstContent = shown.none { !it.showsPlaceholderShimmer() } &&
+                (input.continueWatchingItems.isNotEmpty() || input.homeRows.any { it is HomeRow.CollectionRow })
+            // A faster provider below the fold may have arrived first. Replace
+            // the focused placeholder as soon as the top catalog catches up.
+            val firstRowReady = shown.firstOrNull()?.showsPlaceholderShimmer() == true &&
+                input.homeRows.firstOrNull() is HomeRow.Catalog
+            when {
+                firstCatalog || firstContent || firstRowReady -> 0L
+                catalogsLoadInProgress -> 80L
+                else -> 32L
+            }
+        }
+        .collectLatest { input ->
+            val shouldWarmStart = _modernHomePresentation.value.rows.list.isEmpty()
+            val visibleCatalogRowCount = input.catalogRows.count { it.items.isNotEmpty() }
+            val warmStartCatalogRowCount = if (input.continueWatchingItems.isNotEmpty()) 2 else 3
+
+            if (shouldWarmStart && visibleCatalogRowCount > warmStartCatalogRowCount) {
+                val warmStartPresentation = withContext(Dispatchers.Default) {
+                    buildModernHomePresentation(
+                        input = input,
+                        cache = modernCarouselRowBuildCache,
+                        context = appContext,
+                        maxCatalogRows = warmStartCatalogRowCount
+                    )
+                }
+                if (_modernHomePresentation.value != warmStartPresentation) {
+                    _modernHomePresentation.value = warmStartPresentation
+                }
+            }
+
+            val presentation = withContext(Dispatchers.Default) {
+                buildModernHomePresentation(
+                    input = input,
+                    cache = modernCarouselRowBuildCache,
+                    context = appContext
+                )
+            }
+            if (_modernHomePresentation.value != presentation) {
+                _modernHomePresentation.value = presentation
+            }
+        }
 }
 
 internal fun HomeViewModel.observeExternalMetaPrefetchPreferencePipeline() {
@@ -421,7 +334,7 @@ internal fun HomeViewModel.requestTrailerPreviewPipeline(
     apiType: String,
     fallbackYtId: String? = null
 ) {
-    if (!AppFeaturePolicy.inAppTrailerPlaybackEnabled) return
+    if (itemId.isCatalogPlaceholderId() || !AppFeaturePolicy.inAppTrailerPlaybackEnabled) return
     if (startupGracePeriodActive) return
     if (ServerItemRef.isServerId(itemId)) return
 
@@ -565,6 +478,7 @@ private fun HomeViewModel.prefetchDetailMeta(item: MetaPreview) {
 }
 
 internal fun HomeViewModel.onItemFocusPipeline(item: MetaPreview) {
+    if (item.id.isCatalogPlaceholderId()) return
     if (startupGracePeriodActive) {
         deferredEnrichItem = item
         return
@@ -733,7 +647,7 @@ internal fun HomeViewModel.onItemFocusPipeline(item: MetaPreview) {
  * opportunistic and the focused path retries anyway, so aligning the two would only add requests.
  */
 internal fun HomeViewModel.preloadAdjacentItemPipeline(item: MetaPreview) {
-    if (startupGracePeriodActive) return
+    if (startupGracePeriodActive || item.id.isCatalogPlaceholderId()) return
     if (item.id in prefetchedTmdbIds || item.id in prefetchedExternalMetaIds) return
     if (pendingTmdbEnrichItemId == item.id || pendingAdjacentPrefetchItemId == item.id) return
 

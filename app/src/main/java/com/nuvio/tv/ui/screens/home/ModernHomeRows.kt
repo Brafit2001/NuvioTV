@@ -39,9 +39,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -61,7 +59,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
-import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -98,6 +95,7 @@ import com.nuvio.tv.domain.model.CardDepthSurface
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.ContinueWatchingCardStyle
 import com.nuvio.tv.domain.model.PLACEHOLDER_IMAGE_URL
+import com.nuvio.tv.domain.model.isCatalogPlaceholderId
 import com.nuvio.tv.domain.model.isPlaceholder
 import com.nuvio.tv.ui.components.ContinueWatchingCard
 import com.nuvio.tv.ui.components.FocusGifOverlay
@@ -108,7 +106,7 @@ import com.nuvio.tv.ui.components.continueWatchingShouldBlur
 import com.nuvio.tv.ui.components.continueWatchingUsesEpisodeThumbnails
 import com.nuvio.tv.ui.components.LocalCardDepthStyle
 import com.nuvio.tv.ui.components.MonochromePosterPlaceholder
-import com.nuvio.tv.ui.components.TrailerPlayer
+import com.nuvio.tv.ui.components.PosterTrailer
 import com.nuvio.tv.ui.components.WatchedMarker
 import com.nuvio.tv.ui.components.placeholderCardShimmer
 import com.nuvio.tv.ui.components.nuvioCardDepth
@@ -127,12 +125,10 @@ import com.nuvio.tv.ui.util.StableRef
 import com.nuvio.tv.ui.util.asStable
 import com.nuvio.tv.ui.util.contentTextDirection
 import com.nuvio.tv.ui.util.rememberLongPressKeyTracker
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.debounce
 
 private const val MODERN_HORIZONTAL_FOCUS_DEBOUNCE_MS = 140L
-private const val POSTER_PREFETCH_DISTANCE = 1
+private const val POSTER_PREFETCH_DISTANCE = 3
 private const val NESTED_PREFETCH_COUNT = 2
 
 internal val LocalVerticalRowsScrolling = compositionLocalOf<State<Boolean>> { mutableStateOf(false) }
@@ -148,12 +144,38 @@ internal val LocalVerticalRowsScrolling = compositionLocalOf<State<Boolean>> { m
  */
 internal val LocalFastScrollActive = compositionLocalOf<State<Boolean>> { mutableStateOf(false) }
 
+// Keep target changes and the settle timer in their own restart scope. Neither
+// the lazy item nor its artwork needs to recompose on every D-pad press.
+@Composable
+private fun RowItemFocusEffects(
+    requester: FocusRequester,
+    isTargetItem: State<Boolean>,
+    isFocused: State<Boolean>,
+    settleKey: String? = null,
+    onSettled: () -> Unit = {}
+) {
+    if (isTargetItem.value) {
+        // Only request on entering the target. Losing focus to the sidebar
+        // while still the saved target must not pull it back.
+        LaunchedEffect(requester) {
+            if (!isFocused.value) runCatching { requester.requestFocus() }
+        }
+    }
+    if (settleKey != null && isFocused.value) {
+        val latestOnSettled by rememberUpdatedState(onSettled)
+        LaunchedEffect(settleKey) {
+            delay(MODERN_HORIZONTAL_FOCUS_DEBOUNCE_MS)
+            if (isFocused.value) latestOnSettled()
+        }
+    }
+}
+
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun ModernContinueWatchingRowItem(
     payload: ModernPayload.ContinueWatching,
     requester: FocusRequester,
-    isTargetItem: Boolean = false,
+    isTargetItem: State<Boolean>,
     cardWidth: Dp,
     imageHeight: Dp,
     blurUnwatchedEpisodes: Boolean,
@@ -168,27 +190,10 @@ private fun ModernContinueWatchingRowItem(
     val item = payload.item
     val onClick = remember(item) { { onContinueWatchingClick(item) } }
     val onLongPress = remember(item) { { onShowOptions(item) } }
-    var focusEventId by remember { mutableIntStateOf(0) }
-    var isCardFocused by remember { mutableStateOf(false) }
+    val isCardFocused = remember { mutableStateOf(false) }
     val latestOnFocused by rememberUpdatedState(onFocused)
 
-    LaunchedEffect(focusEventId, isCardFocused) {
-        if (focusEventId == 0 || !isCardFocused) return@LaunchedEffect
-        
-        // Update global focus state immediately so "self-claiming" logic in other items
-        // knows this item is now the one in charge.
-        latestOnFocused()
-
-        val targetEventId = focusEventId
-        delay(MODERN_HORIZONTAL_FOCUS_DEBOUNCE_MS)
-        if (!isCardFocused || focusEventId != targetEventId) return@LaunchedEffect
-    }
-
-    LaunchedEffect(isTargetItem) {
-        if (isTargetItem && !isCardFocused) {
-            runCatching { requester.requestFocus() }
-        }
-    }
+    RowItemFocusEffects(requester, isTargetItem, isCardFocused)
 
     ContinueWatchingCard(
         item = item,
@@ -200,14 +205,12 @@ private fun ModernContinueWatchingRowItem(
         useEpisodeThumbnails = useEpisodeThumbnails,
         cardStyle = continueWatchingCardStyle,
         cornerRadius = continueWatchingCornerRadius,
-        isFocused = isCardFocused,
+        isFocused = isCardFocused.value,
         modifier = modifier
             .focusRequester(requester)
             .onFocusChanged {
-                isCardFocused = it.isFocused
-                if (it.isFocused) {
-                    focusEventId += 1
-                }
+                isCardFocused.value = it.isFocused
+                if (it.isFocused) latestOnFocused()
             }
     )
 }
@@ -218,7 +221,7 @@ private fun ModernCatalogRowItem(
     item: ModernCarouselItem,
     payload: ModernPayload,
     requester: FocusRequester,
-    isTargetItem: Boolean = false,
+    isTargetItem: State<Boolean>,
     useLandscapePosters: Boolean,
     alwaysShowLandscapeClearlogo: Boolean = false,
     showLabels: Boolean,
@@ -236,7 +239,6 @@ private fun ModernCatalogRowItem(
     expandedTrailerPreviewUrl: () -> String?,
     expandedTrailerPreviewAudioUrl: () -> String?,
     isCatalogItemWatched: (MetaPreview) -> Boolean,
-    isFocusTarget: Boolean = false,
     onFocused: () -> Unit,
     onItemFocus: (MetaPreview) -> Unit,
     onPreloadAdjacentItem: () -> Unit,
@@ -256,6 +258,7 @@ private fun ModernCatalogRowItem(
     }
 
     val metaPreview = item.metaPreview
+    val isPlaceholder = payload is ModernPayload.Catalog && payload.itemId.isCatalogPlaceholderId()
     val isWatched = metaPreview?.let { isCatalogItemWatched(it) } ?: false
     val enrichedMeta by remember(payload, enrichedPreviews) {
         derivedStateOf { (payload as? ModernPayload.Catalog)?.itemId?.let { enrichedPreviews.value.map[it] } }
@@ -263,65 +266,16 @@ private fun ModernCatalogRowItem(
     val enrichedLogoUrl = enrichedMeta?.logo
     val enrichedBackdropUrl = enrichedMeta?.backdropUrl
 
-    var focusEventId by remember { mutableIntStateOf(0) }
-    var isCardFocused by remember { mutableStateOf(false) }
+    val isCardFocused = remember { mutableStateOf(false) }
     val latestOnFocused by rememberUpdatedState(onFocused)
     val latestOnItemFocus by rememberUpdatedState(onItemFocus)
-    val latestOnPreloadAdjacentItem by rememberUpdatedState(onPreloadAdjacentItem)
-    val latestOnCatalogSelectionFocused by rememberUpdatedState(onCatalogSelectionFocused)
-
-    // Bump focusEventId to re-trigger selection reporting.
-    //LaunchedEffect(focusKey, isTargetItem) {
-    //    if (isTargetItem && isCardFocused) {
-    //        focusEventId++
-    //    }
-    //}
-
-    LaunchedEffect(focusEventId, isCardFocused, focusKey) {
-        if (focusEventId == 0 || !isCardFocused) {
-            return@LaunchedEffect
-        }
-
-        // Update global focus state immediately so "self-claiming" logic in other items
-        // knows this item is now the one in charge.
-        latestOnFocused()
-
-        val targetEventId = focusEventId
-        delay(MODERN_HORIZONTAL_FOCUS_DEBOUNCE_MS)
-        if (!isCardFocused || focusEventId != targetEventId) {
-            return@LaunchedEffect
-        }
-
-        // Heavy "settled" work (trailers, enrichment) remains debounced.
-        item.metaPreview?.let { latestOnItemFocus(it) }
-        latestOnPreloadAdjacentItem()
-        when (payload) {
-            is ModernPayload.Catalog -> {
-                if (!payload.itemId.startsWith("__placeholder_")) {
-                    latestOnCatalogSelectionFocused(
-                        FocusedCatalogSelection(
-                            focusKey = focusKey,
-                            payload = payload
-                        )
-                    )
-                }
-            }
-            is ModernPayload.CollectionFolder -> {
-                latestOnCatalogSelectionFocused(
-                    FocusedCatalogSelection(
-                        focusKey = focusKey,
-                        payload = payload
-                    )
-                )
-            }
-            is ModernPayload.ContinueWatching -> Unit
-        }
-    }
-
-    LaunchedEffect(isTargetItem) {
-        if (isTargetItem && !isCardFocused) {
-            runCatching { requester.requestFocus() }
-        }
+    RowItemFocusEffects(
+        requester, isTargetItem, isCardFocused,
+        settleKey = if (isPlaceholder) null else focusKey
+    ) {
+        metaPreview?.let(onItemFocus)
+        onPreloadAdjacentItem()
+        onCatalogSelectionFocused(FocusedCatalogSelection(focusKey, payload))
     }
 
     val suppressCardExpansionForHeroTrailer =
@@ -332,16 +286,14 @@ private fun ModernCatalogRowItem(
     // backdrop on a card that is not actually focused (#2815).
     val effectiveBackdropExpanded by remember(isBackdropExpanded, suppressCardExpansionForHeroTrailer) {
         derivedStateOf {
-            isCardFocused && isBackdropExpanded() && !suppressCardExpansionForHeroTrailer
+            isCardFocused.value && isBackdropExpanded() && !suppressCardExpansionForHeroTrailer
         }
     }
 
-    val wantsExpandedCardTrailer =
+    val cardTrailersEnabled =
         effectiveAutoplayEnabled &&
-            isCardFocused &&
-            trailerPlaybackTarget == FocusedPosterTrailerPlaybackTarget.EXPANDED_CARD &&
-            effectiveBackdropExpanded
-    val playTrailerInExpandedCard = wantsExpandedCardTrailer && !LocalSidebarExpanded.current
+            trailerPlaybackTarget == FocusedPosterTrailerPlaybackTarget.EXPANDED_CARD
+    val playTrailerInExpandedCard = cardTrailersEnabled && effectiveBackdropExpanded && !LocalSidebarExpanded.current
     val trailerPreviewUrl = if (playTrailerInExpandedCard) {
         expandedTrailerPreviewUrl()
     } else {
@@ -381,7 +333,7 @@ private fun ModernCatalogRowItem(
         modifier = modifier,
         focusedPosterBackdropExpandEnabled = effectiveExpandEnabled,
         isBackdropExpanded = effectiveBackdropExpanded,
-        playTrailerInExpandedCard = playTrailerInExpandedCard,
+        cardTrailersEnabled = cardTrailersEnabled,
         focusedPosterBackdropTrailerMuted = focusedPosterBackdropTrailerMuted,
         trailerPreviewUrl = trailerPreviewUrl,
         trailerPreviewAudioUrl = trailerPreviewAudioUrl,
@@ -389,24 +341,17 @@ private fun ModernCatalogRowItem(
         enrichedLogoUrl = enrichedLogoUrl,
         enrichedBackdropUrl = enrichedBackdropUrl,
         focusRequester = requester,
-        onFocused = {
-            focusEventId += 1
-        },
+        onFocused = { latestOnFocused() },
         onFocusStateChanged = { focused ->
-            isCardFocused = focused
+            isCardFocused.value = focused
         },
-        onClick = {
+        onClick = click@{
+            if (isPlaceholder) return@click
             latestOnFocused()
             item.metaPreview?.let { latestOnItemFocus(it) }
             when (payload) {
                 is ModernPayload.Catalog -> {
-                    if (!payload.itemId.startsWith("__placeholder_")) {
-                        onNavigateToDetail(
-                            payload.itemId,
-                            payload.itemType,
-                            payload.addonBaseUrl
-                        )
-                    }
+                    onNavigateToDetail(payload.itemId, payload.itemType, payload.addonBaseUrl)
                 }
                 is ModernPayload.CollectionFolder -> {
                     onNavigateToFolderDetail(
@@ -503,7 +448,7 @@ internal fun ModernRowSection(
     // before loading starts and would never see the flag go up.
     val firstCardKey = remember(rowKey) { "${rowKey}__first" }
     val firstIsPlaceholder = (row.items.list.firstOrNull()?.payload as? ModernPayload.Catalog)
-        ?.itemId?.startsWith("__placeholder_") == true
+        ?.itemId.isCatalogPlaceholderId()
     val pinFirstCard = remember(rowKey) { mutableStateOf(firstIsPlaceholder) }
     val pinSpent = remember(rowKey) { mutableStateOf(false) }
     // Lent to the card, not the slot: slot 0 would hand the key to whatever lands there.
@@ -650,6 +595,7 @@ internal fun ModernRowSection(
             row.key,
             density,
             imageLoader,
+            firstItemKey,
             isActiveRow,
             isVerticalRowsScrollingState,
             rowItemCount,
@@ -689,33 +635,25 @@ internal fun ModernRowSection(
                 imageLoader.enqueueIfNeeded(request)
             }
 
-            snapshotFlow { isActiveRow() && !isVerticalRowsScrollingState.value }
-                .distinctUntilChanged()
-                .collectLatest { active ->
-                    if (!active) return@collectLatest
-                    delay(150) // Wait before spamming image requests to survive rapid vertical D-pad scrolls!
-                    val initialItems = currentRowState.value.items.list
-                    withContext(Dispatchers.IO) {
-                        for (i in 0 until minOf(POSTER_PREFETCH_DISTANCE, initialItems.size)) {
-                            val item = initialItems.getOrNull(i) ?: continue
-                            prefetch(item)
-                        }
-                    }
-
-                    snapshotFlow {
-                        rowListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                    }
-                        .distinctUntilChanged()
-                        .collect { lastVisibleIndex ->
-                            val currentItems = currentRowState.value.items.list
-                            withContext(Dispatchers.IO) {
-                                for (i in (lastVisibleIndex + 1)..(lastVisibleIndex + POSTER_PREFETCH_DISTANCE)) {
-                                    val item = currentItems.getOrNull(i) ?: continue
-                                    prefetch(item)
-                                }
-                            }
-                        }
+            var previous: IntRange? = null
+            snapshotFlow {
+                val visible = rowListState.layoutInfo.visibleItemsInfo
+                if (!isActiveRow() || isVerticalRowsScrollingState.value || visible.isEmpty()) null
+                else visible.first().index..visible.last().index
+            }.collect { visible ->
+                if (visible == null) {
+                    previous = null
+                    return@collect
                 }
+                val last = previous
+                previous = visible
+                val backwards = last != null && (visible.first < last.first || visible.last < last.last)
+                val items = currentRowState.value.items.list
+                val targets = posterPrefetchIndices(visible, items.size, backwards, POSTER_PREFETCH_DISTANCE)
+                withContext(Dispatchers.IO) {
+                    for (index in targets) prefetch(items[index])
+                }
+            }
         }
 
         val layoutDirection = LocalLayoutDirection.current
@@ -816,12 +754,8 @@ internal fun ModernRowSection(
                 state = rowListState,
                 modifier = Modifier
                     .recompositionHighlighter()
-                    .focusRequester(rowFocusRequester)
-                    .focusRestorer {
-                        val savedIdx = rowFocusedIndex.value
-                        itemFocusRequesters[savedIdx]
-                            ?: itemFocusRequesters[0]
-                            ?: FocusRequester.Default
+                    .restoreHomeFocus(rowFocusRequester) {
+                        itemFocusRequesters[rowFocusedIndex.value] ?: itemFocusRequesters[0]
                     }
                     .focusGroup(),
                 contentPadding = PaddingValues(horizontal = rowStartPadding),
@@ -841,7 +775,7 @@ internal fun ModernRowSection(
                     contentType = { _, item ->
                         when (val payload = item.payload) {
                             is ModernPayload.ContinueWatching -> "modern_cw_card"
-                            is ModernPayload.Catalog -> if (payload.itemId.startsWith("__placeholder_")) "placeholder" else payload.itemType
+                            is ModernPayload.Catalog -> if (payload.itemId.isCatalogPlaceholderId()) "placeholder" else payload.itemType
                             is ModernPayload.CollectionFolder -> "modern_collection_folder_card"
                         }
                     }
@@ -857,9 +791,7 @@ internal fun ModernRowSection(
                         }
                     }
 
-                    // Use derivedStateOf so only the ONE item that becomes/loses
-                    // target status recomposes — not all items in all visible rows.
-                    val isTargetItem by remember(row.key, index) {
+                    val isTargetItem = remember(row.key, index) {
                         derivedStateOf {
                             val isPending = pendingRowFocusKey.value == row.key &&
                                 (pendingRowFocusIndex.value ?: 0) == index
@@ -893,9 +825,9 @@ internal fun ModernRowSection(
                             val prevCatalogItem = row.items.list.getOrNull(index - 1)?.metaPreview
                             val metaPreview = item.metaPreview
                             val isPlaceholder = payload is ModernPayload.Catalog &&
-                                payload.itemId.startsWith("__placeholder_")
+                                payload.itemId.isCatalogPlaceholderId()
                             val onLongPress: () -> Unit = when {
-                                payload is ModernPayload.Catalog && metaPreview != null -> remember(metaPreview, payload.addonBaseUrl) {
+                                !isPlaceholder && payload is ModernPayload.Catalog && metaPreview != null -> remember(metaPreview, payload.addonBaseUrl) {
                                     {
                                         onCatalogItemLongPress(metaPreview, payload.addonBaseUrl)
                                         Unit
@@ -920,10 +852,11 @@ internal fun ModernRowSection(
                                 }
                             }
                             val placeholderFocusBlock = isPlaceholder && index > 0
-                            Box(modifier = if (placeholderFocusBlock) {
+                            val catalogModifier = if (placeholderFocusBlock) {
                                 Modifier.focusProperties { canFocus = false }
-                            } else Modifier) {
+                            } else Modifier
                             ModernCatalogRowItem(
+                                modifier = catalogModifier,
                                 item = item,
                                 payload = payload,
                                 requester = requester,
@@ -961,7 +894,6 @@ internal fun ModernRowSection(
                                 onExpandedCatalogFocusKeyChange = onExpandedCatalogFocusKeyChange,
                                 enrichedPreviews = enrichedPreviews
                             )
-                            } // Box
                         }
                     }
                 }
@@ -984,7 +916,7 @@ private fun ModernCarouselCard(
     cardHeight: Dp,
     focusedPosterBackdropExpandEnabled: Boolean,
     isBackdropExpanded: Boolean,
-    playTrailerInExpandedCard: Boolean,
+    cardTrailersEnabled: Boolean,
     focusedPosterBackdropTrailerMuted: Boolean,
     trailerPreviewUrl: String?,
     trailerPreviewAudioUrl: String?,
@@ -1011,13 +943,14 @@ private fun ModernCarouselCard(
         expandEnabled = focusedPosterBackdropExpandEnabled,
         isBackdropExpanded = isBackdropExpanded
     )
-    val animatedCardWidthState = if (focusedPosterBackdropExpandEnabled) {
-        animateDpAsState(
+    val widthModifier = if (focusedPosterBackdropExpandEnabled) {
+        val animatedWidth = animateDpAsState(
             targetValue = targetCardWidth,
             label = "modernCardWidth"
         )
+        Modifier.animatedWidth(animatedWidth)
     } else {
-        rememberUpdatedState(cardWidth)
+        Modifier.width(cardWidth)
     }
     // Freeze the logo URL for row cards - enrichment updates must not cause flickering.
     // The first non-blank value wins and is never replaced.
@@ -1118,7 +1051,6 @@ private fun ModernCarouselCard(
         }
     }
     var landscapeLogoLoadFailed by remember(effectiveLogoUrl) { mutableStateOf(false) }
-    val shouldPlayTrailerInCard = playTrailerInExpandedCard && !trailerPreviewUrl.isNullOrBlank()
     var trailerFirstFrameRendered by remember(trailerPreviewUrl) { mutableStateOf(false) }
 
     // Use the image model directly — Coil's memory cache handles repeated
@@ -1167,7 +1099,7 @@ private fun ModernCarouselCard(
 
     Column(
         modifier = modifier
-            .animatedWidth(animatedCardWidthState)
+            .then(widthModifier)
             .recompositionHighlighter(),
         verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
     ) {
@@ -1305,20 +1237,17 @@ private fun ModernCarouselCard(
                         )
                     }
 
-                    if (shouldPlayTrailerInCard) {
-                        key(trailerPreviewUrl) {
-                            TrailerPlayer(
-                                trailerUrl = trailerPreviewUrl,
-                                trailerAudioUrl = trailerPreviewAudioUrl,
-                                isPlaying = true,
-                                onEnded = onTrailerEnded,
-                                onFirstFrameRendered = { trailerFirstFrameRendered = true },
-                                muted = focusedPosterBackdropTrailerMuted,
-                                cropToFill = true,
-                                overscanZoom = MODERN_TRAILER_OVERSCAN_ZOOM,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
+                    if (cardTrailersEnabled) {
+                        PosterTrailer(
+                            trailerUrl = trailerPreviewUrl,
+                            trailerAudioUrl = trailerPreviewAudioUrl,
+                            onEnded = onTrailerEnded,
+                            onFirstFrameRendered = { trailerFirstFrameRendered = true },
+                            muted = focusedPosterBackdropTrailerMuted,
+                            cropToFill = true,
+                            overscanZoom = MODERN_TRAILER_OVERSCAN_ZOOM,
+                            modifier = Modifier.fillMaxSize()
+                        )
                     }
                 }
 

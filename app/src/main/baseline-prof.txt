@@ -21451,6 +21451,13 @@ HSPLcom/nuvio/tv/ui/components/ContinueWatchingSectionKt;->getBrokenImageUrls()L
 Lcom/nuvio/tv/ui/components/ErrorStateKt;
 Lcom/nuvio/tv/ui/components/LightweightCardKt;
 HSPLcom/nuvio/tv/ui/components/LightweightCardKt**->**(**)**
+HSPLcom/nuvio/tv/ui/components/TrailerPlayerKt**->**(**)**
+HSPLcom/nuvio/tv/ui/screens/home/HomeLoadingKt**->**(**)**
+HSPLcom/nuvio/tv/ui/screens/home/ModernHomeContentKt**->**(**)**
+HSPLcom/nuvio/tv/ui/screens/home/ModernHomeHeroKt**->**(**)**
+HSPLcom/nuvio/tv/ui/screens/home/ModernHomeImagesKt**->**(**)**
+HSPLcom/nuvio/tv/ui/screens/home/ModernHomeRowsKt**->**(**)**
+HSPLcom/nuvio/tv/ui/screens/home/ModernHomeRowsListKt**->**(**)**
 Lcom/nuvio/tv/ui/components/LoadingIndicatorKt;
 HSPLcom/nuvio/tv/ui/components/LoadingIndicatorKt;->$r8$lambda$L4W1HZqy-NuIrp6fi0K--Oc5c2s(Landroidx/compose/ui/graphics/GraphicsLayerScope;)Lkotlin/Unit;
 HSPLcom/nuvio/tv/ui/components/LoadingIndicatorKt;->LoadingIndicator$lambda$0$0$0(Landroidx/compose/ui/graphics/GraphicsLayerScope;)Lkotlin/Unit;

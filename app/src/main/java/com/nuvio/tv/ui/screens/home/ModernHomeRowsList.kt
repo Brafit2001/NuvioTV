@@ -30,8 +30,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.platform.LocalFocusManager
@@ -62,9 +62,19 @@ import com.nuvio.tv.ui.util.recompositionHighlighter
 import com.nuvio.tv.ui.components.rememberPlaceholderShimmerOffsetState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.debounce
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
+
+// Resolve the fallback on entry. Reading a saved row or column in composition
+// would rebuild the list modifier on every change of focus.
+internal fun Modifier.restoreHomeFocus(
+    group: FocusRequester,
+    fallback: () -> FocusRequester?
+): Modifier = focusRequester(group).focusProperties {
+    onExit = { group.saveFocusedChild() }
+    onEnter = {
+        if (!group.restoreFocusedChild()) fallback()?.requestFocus()
+    }
+}
 
 @OptIn(
     ExperimentalFoundationApi::class,
@@ -133,9 +143,6 @@ internal fun ModernHomeRowsList(
     onPendingRowFocusCleared: () -> Unit,
     onActiveRowKeyChange: (String?) -> Unit,
     onActiveItemIndexChange: (Int) -> Unit,
-    lastHeroNavigationAtMs: State<Long>,
-    onLastHeroNavigationAtMsChange: (Long) -> Unit,
-    onHeroFocusSettleDelayChange: (Long) -> Unit,
     lastFocusedContinueWatchingIndex: State<Int>,
     onLastFocusedContinueWatchingIndexChange: (Int) -> Unit,
     focusedCatalogSelection: State<FocusedCatalogSelection?>,
@@ -153,6 +160,17 @@ internal fun ModernHomeRowsList(
 
     val latestOnActiveRowKeyChange = rememberUpdatedState(onActiveRowKeyChange)
     val latestOnActiveItemIndexChange = rememberUpdatedState(onActiveItemIndexChange)
+    val reportActiveRow = remember(activeRowKey) {
+        // The initial row may already have been assigned during restoration.
+        // Report it once, then leave its ratings prefetch alone while moving across it.
+        var reported: String? = null
+        { key: String ->
+            if (reported != key || activeRowKey.value != key) {
+                latestOnActiveRowKeyChange.value(key)
+                reported = key
+            }
+        }
+    }
 
     val rowFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     val stableItemFocusRequestersByRow = remember { mutableMapOf<String, StableRef<MutableMap<Int, FocusRequester>>>() }
@@ -161,7 +179,7 @@ internal fun ModernHomeRowsList(
     val context = LocalContext.current
     val layoutDirection = LocalLayoutDirection.current
     val verticalPrefetchImageLoader = context.imageLoader
-    val latestCarouselRowsForImagePrefetch = rememberUpdatedState(carouselRows)
+    val latestCarouselRows = rememberUpdatedState(carouselRows)
 
     LaunchedEffect(
         verticalPrefetchImageLoader,
@@ -175,58 +193,41 @@ internal fun ModernHomeRowsList(
         landscapeCatalogCardHeight
     ) {
         snapshotFlow {
-            verticalRowListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-        }
-            .distinctUntilChanged()
-            .debounce(240L) // VERTICAL_PREFETCH_DEBOUNCE_MS
-            .collect { lastVisibleRowIndex ->
-                withContext(Dispatchers.IO) {
-                    val item = latestCarouselRowsForImagePrefetch.value.list
-                        .getOrNull(lastVisibleRowIndex + 1)?.items?.list?.firstOrNull() ?: return@withContext
-                    if (item.payload is ModernPayload.ContinueWatching) return@withContext
+            // Observe the row too, so a shimmer replaced in place warms its posters.
+            val last = verticalRowListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
+            if (last == null || isFastScrolling.value) null
+            else latestCarouselRows.value.list.getOrNull(last + 1)
+        }.collectLatest { row ->
+            if (row == null || row.isLoading) return@collectLatest
+            delay(100L)
+            val start = focusedItemByRowMap[row.key] ?: 0
+            withContext(Dispatchers.IO) {
+                for (i in start until minOf(start + 4, row.items.size)) {
+                    val item = row.items[i]
+                    if (item.payload is ModernPayload.ContinueWatching) continue
                     val request = item.catalogPrefetchRequest(
                         context, density, useLandscapePosters, alwaysShowLandscapeClearlogo,
                         portraitCatalogCardWidth, portraitCatalogCardHeight,
                         landscapeCatalogCardWidth, landscapeCatalogCardHeight
-                    ) ?: return@withContext
+                    ) ?: continue
                     verticalPrefetchImageLoader.enqueueIfNeeded(request)
                 }
             }
-    }
-
-    val latestOnRequestLazyCatalogLoad = rememberUpdatedState(onRequestLazyCatalogLoad)
-    val latestCarouselRowsForLazy = rememberUpdatedState(carouselRows)
-    LaunchedEffect(verticalRowListState) {
-        val prefetchAheadForLazy = 2
-        snapshotFlow {
-            val info = verticalRowListState.layoutInfo
-            val firstVisible = info.visibleItemsInfo.firstOrNull()?.index ?: -1
-            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
-            firstVisible to lastVisible
-        }.collectLatest { (firstVisible, lastVisible) ->
-            if (lastVisible < 0) return@collectLatest
-            // Debounce: restarts on every new emission during rapid scroll.
-            // Only fires when visible indices stabilize for 240ms.
-            delay(240)
-            val rows = latestCarouselRowsForLazy.value
-            for (idx in firstVisible.coerceAtLeast(0)..(lastVisible + prefetchAheadForLazy)) {
-                val row = rows.list.getOrNull(idx) ?: continue
-                if (row.isLoading && row.items.list.firstOrNull()?.imageUrl.isPlaceholder()) {
-                    val legacyKey = catalogRowLegacyKey(
-                        row.addonId ?: continue,
-                        row.apiType ?: continue,
-                        row.catalogId ?: continue
-                    )
-                    latestOnRequestLazyCatalogLoad.value(legacyKey)
-                }
-            }
         }
     }
 
-    val focusRestorerRequester = remember(activeRowKey) {
-        {
-            activeRowKey.value?.let { rowFocusRequesters[it] } ?: FocusRequester.Default
+    // Let catalog data arrive before the list starts composing its next off-screen row.
+    // Poster prefetch above still only runs for the adjacent row.
+    LoadVisibleHomeCatalogs(verticalRowListState, ahead = 3, onRequestLazyCatalogLoad) { idx ->
+        val row = carouselRows.list.getOrNull(idx) ?: return@LoadVisibleHomeCatalogs null
+        if (!row.isLoading || !row.items.list.firstOrNull()?.imageUrl.isPlaceholder()) {
+            return@LoadVisibleHomeCatalogs null
         }
+        catalogRowLegacyKey(
+            row.addonId ?: return@LoadVisibleHomeCatalogs null,
+            row.apiType ?: return@LoadVisibleHomeCatalogs null,
+            row.catalogId ?: return@LoadVisibleHomeCatalogs null
+        )
     }
 
     val defaultBringIntoViewSpec = LocalBringIntoViewSpec.current
@@ -240,7 +241,7 @@ internal fun ModernHomeRowsList(
     // old one would read a layout that has stopped updating.
     val needsPlaceholderShimmer by remember(verticalRowListState) {
         derivedStateOf {
-            val rows = latestCarouselRowsForLazy.value.list
+            val rows = latestCarouselRows.value.list
             verticalRowListState.layoutInfo.visibleItemsInfo.any { visibleRow ->
                 rows.getOrNull(visibleRow.index)?.showsPlaceholderShimmer() == true
             }
@@ -275,8 +276,9 @@ internal fun ModernHomeRowsList(
                 .padding(bottom = catalogBottomPadding)
                 .clipToBounds()
                 .graphicsLayer { alpha = trailerContentAlpha() }
-                .focusRequester(contentFocusRequester)
-                .focusRestorer { focusRestorerRequester() }
+                .restoreHomeFocus(contentFocusRequester) {
+                    activeRowKey.value?.let { rowFocusRequesters[it] }
+                }
                 .onPreviewKeyEvent { event ->
                     val firstRowKey = carouselRows.list.firstOrNull()?.key
                     val lastRowKey = carouselRows.list.lastOrNull()?.key
@@ -340,7 +342,7 @@ internal fun ModernHomeRowsList(
                         else {
                             val savedIdx = (focusedItemByRowMap[targetRow.key] ?: 0)
                                 .coerceIn(0, (targetRow.items.list.size - 1).coerceAtLeast(0))
-                            latestOnActiveRowKeyChange.value(targetRow.key)
+                            reportActiveRow(targetRow.key)
                             latestOnActiveItemIndexChange.value(savedIdx)
 
                             val targetItemKey = targetRow.items.list.getOrNull(savedIdx)?.key
@@ -368,21 +370,9 @@ internal fun ModernHomeRowsList(
                 }
                 val stableOnRowItemFocused = remember {
                     { rowKey: String, index: Int, isContinueWatchingRow: Boolean ->
-                        val rowBecameActive = activeRowKey.value != rowKey
-                        val itemChanged = activeItemIndex.value != index
-                        
-                        if (rowBecameActive || itemChanged) {
-                            val now = System.currentTimeMillis()
-                            val timeSinceLastHeroNav = now - lastHeroNavigationAtMs.value
-                            onHeroFocusSettleDelayChange(
-                                if (lastHeroNavigationAtMs.value != 0L &&
-                                    timeSinceLastHeroNav in 1 until 130L // MODERN_HERO_RAPID_NAV_THRESHOLD_MS
-                                ) 400L // MODERN_HERO_RAPID_NAV_SETTLE_MS
-                                else 450L // MODERN_HERO_FOCUS_DEBOUNCE_MS
-                            )
-                            onLastHeroNavigationAtMsChange(now)
-                            onActiveRowKeyChange(rowKey)
-                            onActiveItemIndexChange(index)
+                        reportActiveRow(rowKey)
+                        if (activeItemIndex.value != index) {
+                            latestOnActiveItemIndexChange.value(index)
                         }
 
                         // Always keep the focusedItemByRow map in sync for ALL rows

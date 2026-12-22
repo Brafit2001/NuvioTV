@@ -219,6 +219,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -246,6 +248,12 @@ private const val STARTUP_DEFERRED_WORK_MAX_WAIT_MS = 10_000L
 
 /** Builds a deferred singleton (and its graph) off the main thread. */
 private suspend fun <T> dagger.Lazy<T>.getOffMain(): T = withContext(Dispatchers.IO) { get() }
+
+// Hilt can resolve the HTTP, authentication and storage graphs alongside the first
+// composition. Keep collecting the original flows so later profile changes still apply.
+private fun <T, R> dagger.Lazy<T>.deferredFlow(source: (T) -> Flow<R>): Flow<R> = flow {
+    emitAll(source(getOffMain()))
+}
 
 data class DrawerItem(
     val route: String,
@@ -291,10 +299,10 @@ open class MainActivity : ComponentActivity() {
     lateinit var experienceModeDataStore: ExperienceModeDataStore
 
     @Inject
-    lateinit var memberAccessRepository: MemberAccessRepository
+    lateinit var memberAccessRepository: dagger.Lazy<MemberAccessRepository>
 
     @Inject
-    lateinit var addonRepository: AddonRepository
+    lateinit var addonRepository: dagger.Lazy<AddonRepository>
 
     // dagger.Lazy fields below are not needed for the first frame: they are resolved off the main
     // thread or after startup so their graphs (sync, plugins, realtime...) don't block launch.
@@ -314,7 +322,7 @@ open class MainActivity : ComponentActivity() {
     lateinit var profileManager: ProfileManager
 
     @Inject
-    lateinit var authManager: AuthManager
+    lateinit var authManager: dagger.Lazy<AuthManager>
 
     @Inject
     lateinit var deviceSessionRegistration: dagger.Lazy<DeviceSessionRegistration>
@@ -329,7 +337,7 @@ open class MainActivity : ComponentActivity() {
     lateinit var avatarRepository: dagger.Lazy<AvatarRepository>
 
     @Inject
-    lateinit var profileBackgroundRepository: com.nuvio.tv.data.remote.supabase.ProfileBackgroundRepository
+    lateinit var profileBackgroundRepository: dagger.Lazy<com.nuvio.tv.data.remote.supabase.ProfileBackgroundRepository>
 
     @Inject
     lateinit var trailerPlayerPool: com.nuvio.tv.core.player.TrailerPlayerPool
@@ -389,6 +397,17 @@ open class MainActivity : ComponentActivity() {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         isFirstResumeAfterCreate = true
+        lifecycleScope.launch(Dispatchers.IO) { authManager.get() }
+        lifecycleScope.launch(Dispatchers.IO) { addonRepository.get() }
+        lifecycleScope.launch(Dispatchers.IO) {
+            // Open Coil's disk journal while startup settings load. The first row
+            // should spend its image slots reading artwork, not opening the cache.
+            try {
+                coil3.SingletonImageLoader.get(applicationContext).diskCache?.size
+            } catch (_: java.io.IOException) {
+                // A cache miss or unavailable storage must not block Home.
+            }
+        }
         fullyDrawnReporter.addOnReportDrawnListener { startupDrawn.complete(Unit) }
         window?.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
 
@@ -440,7 +459,9 @@ open class MainActivity : ComponentActivity() {
                 appOnboardingDataStore.hasSeenAuthQrOnFirstLaunch.map<Boolean, Boolean?> { it }
             }
             val hasSeenAuthQrOnFirstLaunch by hasSeenAuthQrFlow.collectAsState(initial = null)
-            val authState by authManager.authState.collectAsState()
+            val authState by remember(authManager) {
+                authManager.deferredFlow { it.authState }
+            }.collectAsState(initial = AuthState.Loading)
             val context = LocalContext.current
 
             LaunchedEffect(authSessionNoticeDataStore, context) {
@@ -505,19 +526,20 @@ open class MainActivity : ComponentActivity() {
             }
             LaunchedEffect(shouldAutoSelectProfile) {
                 if (shouldAutoSelectProfile) {
-                    if (authManager.authState.value is AuthState.FullAccount) {
+                    if (authManager.getOffMain().authState.value is AuthState.FullAccount) {
                         startupSyncService.getOffMain().requestSyncNow()
                     }
                     // Preload profile background catalog so the splash can show it
                     activeProfile?.profileBackgroundId?.let {
-                        profileBackgroundRepository.loadSelectedAndPreload(it)
+                        profileBackgroundRepository.getOffMain().loadSelectedAndPreload(it)
                     }
                 }
             }
 
             var avatarCatalog by remember { mutableStateOf(emptyList<com.nuvio.tv.data.remote.supabase.AvatarCatalogItem>()) }
             var readyAvatarRepository by remember { mutableStateOf<AvatarRepository?>(null) }
-            val avatarMemberAccess by memberAccessRepository.access.collectAsState()
+            val accessFlow = remember(memberAccessRepository) { memberAccessRepository.deferredFlow { it.access } }
+            val avatarMemberAccess by accessFlow.collectAsState(initial = MemberAccess.None)
             val hasProfileAvatarAccess = avatarMemberAccess.entitlements
                 .includes(CosmeticEntitlement.PROFILE_AVATARS)
 
@@ -543,11 +565,11 @@ open class MainActivity : ComponentActivity() {
                 themeDataStore,
                 layoutPreferenceDataStore,
                 experienceModeDataStore,
-                memberAccessRepository
+                accessFlow
             ) {
                 val activeThemeFlow = combine(
                     themeDataStore.themeSelection,
-                    memberAccessRepository.access
+                    accessFlow
                 ) { selection, memberAccess ->
                     selection.copy(
                         theme = resolveAppTheme(selection.theme, memberAccess.entitlements),
@@ -575,62 +597,38 @@ open class MainActivity : ComponentActivity() {
                         experienceModeLoaded = true,
                     )
                 }
-                val layoutAndFeaturesFlow = combine(
-                    layoutPreferenceDataStore.hasChosenLayout,
-                    layoutPreferenceDataStore.sidebarCollapsedByDefault,
-                    layoutPreferenceDataStore.modernSidebarEnabled,
-                    layoutPreferenceDataStore.modernSidebarBlurEnabled,
-                    layoutPreferenceDataStore.discoverLocation,
-                ) { hasChosenLayout, sidebarCollapsed, modernSidebarEnabled, modernSidebarBlurPref, discoverLocation ->
+                val layoutFlow = layoutPreferenceDataStore.observeLayout { layout ->
                     MainUiPrefs(
-                        hasChosenLayout = hasChosenLayout,
-                        sidebarCollapsed = sidebarCollapsed,
-                        modernSidebarEnabled = modernSidebarEnabled,
-                        modernSidebarBlurPref = modernSidebarBlurPref,
-                        discoverLocation = discoverLocation,
+                        hasChosenLayout = layout.hasChosenLayout,
+                        sidebarCollapsed = layout.sidebarCollapsedByDefault,
+                        modernSidebarEnabled = layout.modernSidebarEnabled,
+                        modernSidebarBlurPref = layout.modernSidebarBlurEnabled,
+                        discoverLocation = layout.discoverLocation,
+                        smoothBringIntoViewEnabled = layout.smoothBringIntoViewEnabled,
+                        fastHorizontalNavigationEnabled = layout.fastHorizontalNavigationEnabled,
+                        composeHighlighterEnabled = layout.composeHighlighterEnabled,
+                        cardDepthStyle = layout.cardDepthStyle,
+                        landscapePosterMode = layout.modernLandscapePostersEnabled,
+                        alwaysBackdropWithLogo = layout.alwaysShowLandscapeClearlogo,
                     )
                 }
-                val extraFeaturesFlow = combine(
-                    experienceModeDataStore.addonSetupSkipped,
-                    layoutPreferenceDataStore.smoothBringIntoViewEnabled,
-                    layoutPreferenceDataStore.fastHorizontalNavigationEnabled,
-                    layoutPreferenceDataStore.composeHighlighterEnabled,
-                    themeDataStore.settingsUiStyle,
-                ) { addonSetupSkipped, smoothBringIntoView, fastHorizontalNav, composeHighlighter, settingsUiStyle ->
-                    MainUiPrefs(
-                        addonSetupSkipped = addonSetupSkipped,
-                        smoothBringIntoViewEnabled = smoothBringIntoView,
-                        fastHorizontalNavigationEnabled = fastHorizontalNav,
-                        composeHighlighterEnabled = composeHighlighter,
-                        settingsUiStyle = settingsUiStyle,
-                    )
-                }
-                val landscapePrefsFlow = combine(
-                    layoutPreferenceDataStore.modernLandscapePostersEnabled,
-                    layoutPreferenceDataStore.alwaysShowLandscapeClearlogo
-                ) { landscape, backdropWithLogo -> landscape to backdropWithLogo }
-
                 combine(
                     themeAndExperienceFlow,
-                    layoutAndFeaturesFlow,
-                    extraFeaturesFlow,
-                    layoutPreferenceDataStore.cardDepthStyle,
-                    landscapePrefsFlow
-                ) { themePrefs, layoutPrefs, extraPrefs, cardDepthStyle, (landscapePosterMode, alwaysBackdropWithLogo) ->
-                    themePrefs.copy(
-                        hasChosenLayout = layoutPrefs.hasChosenLayout,
-                        sidebarCollapsed = layoutPrefs.sidebarCollapsed,
-                        modernSidebarEnabled = layoutPrefs.modernSidebarEnabled,
-                        modernSidebarBlurPref = layoutPrefs.modernSidebarBlurPref,
-                        discoverLocation = layoutPrefs.discoverLocation,
-                        addonSetupSkipped = extraPrefs.addonSetupSkipped,
-                        smoothBringIntoViewEnabled = extraPrefs.smoothBringIntoViewEnabled,
-                        fastHorizontalNavigationEnabled = extraPrefs.fastHorizontalNavigationEnabled,
-                        composeHighlighterEnabled = extraPrefs.composeHighlighterEnabled,
-                        settingsUiStyle = extraPrefs.settingsUiStyle,
-                        cardDepthStyle = cardDepthStyle,
-                        landscapePosterMode = landscapePosterMode,
-                        alwaysBackdropWithLogo = alwaysBackdropWithLogo
+                    layoutFlow,
+                    experienceModeDataStore.addonSetupSkipped,
+                    themeDataStore.settingsUiStyle
+                ) { themePrefs, layout, addonSetupSkipped, settingsUiStyle ->
+                    layout.copy(
+                        theme = themePrefs.theme,
+                        customThemeColors = themePrefs.customThemeColors,
+                        memberAccess = themePrefs.memberAccess,
+                        font = themePrefs.font,
+                        amoledMode = themePrefs.amoledMode,
+                        amoledSurfacesMode = themePrefs.amoledSurfacesMode,
+                        experienceMode = themePrefs.experienceMode,
+                        experienceModeLoaded = themePrefs.experienceModeLoaded,
+                        addonSetupSkipped = addonSetupSkipped,
+                        settingsUiStyle = settingsUiStyle
                     )
                 }
             }
@@ -639,7 +637,7 @@ open class MainActivity : ComponentActivity() {
             }
             val installedAddons by key(activeProfileId, startupSession) {
                 remember(addonRepository) {
-                    addonRepository.getInstalledAddons()
+                    addonRepository.deferredFlow { it.getInstalledAddons() }
                 }.collectAsState(initial = null)
             }
             val discoverLocation = mainUiPrefs.discoverLocation
@@ -671,7 +669,9 @@ open class MainActivity : ComponentActivity() {
                     profile = activeProfile,
                     entitlements = mainUiPrefs.memberAccess.entitlements
                 )
-                val profileBgCatalog by profileBackgroundRepository.catalog.collectAsState()
+                val profileBgCatalog by remember(profileBackgroundRepository) {
+                    profileBackgroundRepository.deferredFlow { it.catalog }
+                }.collectAsState(initial = emptyList())
                 // Cache splash background in SharedPreferences so the splash
                 // can show the correct background on cold start when
                 // "remember last profile" skips the profile selection screen.
@@ -814,7 +814,7 @@ open class MainActivity : ComponentActivity() {
                             onContinue = {
                                 lifecycleScope.launch {
                                     val shouldRunRemoteOnboardingSync =
-                                        authManager.authState.value is AuthState.FullAccount
+                                        authManager.get().authState.value is AuthState.FullAccount
 
                                     if (shouldRunRemoteOnboardingSync) {
                                         if (onboardingProfileSyncInProgress) return@launch
@@ -842,7 +842,7 @@ open class MainActivity : ComponentActivity() {
                                     onboardingCompletedThisSession = true
                                     onboardingProfileSyncInProgress = false
                                 }
-                                if (authManager.authState.value is AuthState.FullAccount) {
+                                if (authManager.get().authState.value is AuthState.FullAccount) {
                                     startupSyncService.get().requestSyncNow()
                                 }
                             }
@@ -875,7 +875,7 @@ open class MainActivity : ComponentActivity() {
                             },
                             onProfileSelected = {
                                 hasSelectedProfileThisSession = true
-                                if (authManager.authState.value is AuthState.FullAccount) {
+                                if (authManager.get().authState.value is AuthState.FullAccount) {
                                     startupSyncService.get().requestSyncNow()
                                 }
                             }
@@ -1351,7 +1351,7 @@ open class MainActivity : ComponentActivity() {
             // On cold start, let Home finish its first load before these refreshes compete with it.
             // Later resumes run them right away, as before.
             if (isColdStartResume) awaitStartupDrawn()
-            memberAccessRepository.refreshIfStale()
+            memberAccessRepository.getOffMain().refreshIfStale()
             deviceSessionRegistration.getOffMain().requestForegroundRegistration()
         }
         lifecycleScope.launch {
@@ -2293,7 +2293,7 @@ private fun StartupSplashOverlay(
     )
     val animatedSplashAlphaState = animateFloatAsState(
         targetValue = if (showSplash) 1f else 0f,
-        animationSpec = tween(if (showSplash) 0 else 400),
+        animationSpec = tween(if (showSplash) 0 else NuvioMotion.tokens.durations.quick),
         label = "startupSplashAlpha"
     )
     val isSplashVisible by remember(showSplash) {

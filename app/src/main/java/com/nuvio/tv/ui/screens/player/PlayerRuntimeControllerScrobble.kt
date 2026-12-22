@@ -2,6 +2,7 @@ package com.nuvio.tv.ui.screens.player
 
 import android.os.SystemClock
 import android.util.Log
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
@@ -10,6 +11,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import com.nuvio.tv.data.local.toTrackPreference
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal fun PlayerRuntimeController.preparePlaybackBeforeStart(
     url: String,
     headers: Map<String, String>,
@@ -66,29 +68,33 @@ internal fun PlayerRuntimeController.preparePlaybackBeforeStart(
             )
         }
 
-        // Parallelize ALL independent DataStore/DB startup reads (track prefs, saved progress,
-        // player settings, and device-local display prefs) in a single round-trip to minimize TTFF.
+        // Read settings while the main thread builds the player surface. Saved progress
+        // mutates pendingResumeProgress and must finish on the controller thread before prepare.
         val (startupPrefs, preloadedSettings) = coroutineScope {
-            val prefsDef = async {
+            val prefsDef = async(Dispatchers.IO) {
                 trackPreferenceDataStore.loadStartupSnapshot(
                     contentId = contentIdForPrefs,
                     videoId = videoIdForDelay,
                     loadTrackPreference = shouldLoadTrackPref
                 )
             }
-            val playerSettingsDef = async { playerSettingsDataStore.playerSettings.first() }
-            val aspectDef = async { deviceLocalPlayerPreferences.aspectMode.first() }
-            val fillDef = async { deviceLocalPlayerPreferences.tunneledSurfaceFill.first() }
-            val progressDef = if (partyPositionMs == null && loadSavedProgress) {
-                async { loadSavedProgressSuspend(currentSeason, currentEpisode) }
-            } else {
-                null
+            val playerSettingsDef = async(Dispatchers.IO) { playerSettingsDataStore.playerSettings.first() }
+            val aspectDef = async(Dispatchers.IO) { deviceLocalPlayerPreferences.aspectMode.first() }
+            val fillDef = async(Dispatchers.IO) { deviceLocalPlayerPreferences.tunneledSurfaceFill.first() }
+            if (partyPositionMs == null && loadSavedProgress) {
+                loadSavedProgressSuspend(currentSeason, currentEpisode)
             }
-            progressDef?.await()
             prefsDef.await() to PreloadedPlayerStartupSettings(
                 playerSettings = playerSettingsDef.await(),
                 deviceAspectMode = aspectDef.await(),
                 tunneledSurfaceFill = fillDef.await()
+            )
+        }
+        if (partyPositionMs == null && pendingResumeProgress == null &&
+            _uiState.value.pendingSeekPosition == null && !isServerStream
+        ) {
+            StartupStreamPrebuffer.prewarmDirectStart(
+                playbackUrl, playbackHeaders, currentFilename, currentStreamMimeType, preloadedSettings.playerSettings
             )
         }
         val loadedTrackPref = startupPrefs.trackPreference?.toTrackPreference()

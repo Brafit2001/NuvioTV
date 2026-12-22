@@ -8,9 +8,13 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import com.nuvio.tv.core.player.OpenSubtitlesHasher
+import com.nuvio.tv.data.local.InternalPlayerEngine
+import com.nuvio.tv.data.local.PlayerSettings
 import io.mockk.every
 import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
+import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -25,6 +29,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(UnstableApi::class)
@@ -80,6 +85,162 @@ class StartupStreamPrebufferTest {
             dataSource.close()
         }
         return out.toByteArray()
+    }
+
+    @Test
+    fun manualStartReusesTheOpeningRequestAndKeepsHeadersSeparate() {
+        val payload = testPayload(10_000)
+        server.enqueue(
+            MockResponse().setResponseCode(206)
+                .setHeader("Content-Type", "video/mp4")
+                .setHeader("Content-Range", "bytes 0-9999/10000")
+                .setBody(Buffer().write(payload))
+        )
+        // A second request at the end of the RAM prefix must fail immediately.
+        server.enqueue(MockResponse().setResponseCode(500))
+        val url = server.url("/movie.mp4").toString()
+        val headers = mapOf("X-Profile" to "one")
+        val settings = PlayerSettings()
+        // A picker and a subsequent direct start can both request the same file.
+        StartupStreamPrebuffer.prewarmDirectStart(url, headers, null, "video/mp4", settings)
+        StartupStreamPrebuffer.prewarm(url, headers)
+        assertNull(StartupStreamPrebuffer.findEntry(url, mapOf("X-Profile" to "two")))
+        val upstream = OkHttpDataSource.Factory(httpClient).createDataSource()
+        val bytes = readAll(StartupPrebufferDataSource(upstream, headers), DataSpec(Uri.parse(url)))
+        assertArrayEquals(payload, bytes)
+        assertEquals(1, server.requestCount)
+        assertEquals("one", server.takeRequest().getHeader("X-Profile"))
+    }
+
+    @Test
+    fun subtitleMatchingReusesTheOpeningBytesOnlyForThePlayingRequest() = runBlocking {
+        val payload = ByteArray(3 * 65536).apply {
+            this[0] = 7
+            this[2 * 65536] = 11
+        }
+        val requests = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val range = request.getHeader("Range")
+                requests.add("${request.method} ${range.orEmpty()}".trim())
+                if (request.method == "HEAD") {
+                    return MockResponse().setHeader("Content-Length", payload.size)
+                }
+                val bounds = checkNotNull(range).removePrefix("bytes=").split("-")
+                val start = bounds.first().toInt()
+                val end = bounds.last().toIntOrNull() ?: payload.lastIndex
+                return MockResponse().setResponseCode(206)
+                    .setHeader("Content-Type", "video/mp4")
+                    .setHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                    .setBody(Buffer().write(payload, start, end - start + 1))
+            }
+        }
+        val url = server.url("/movie.mp4").toString()
+        val headers = mapOf("X-Profile" to "one")
+        val upstream = OkHttpDataSource.Factory(httpClient).createDataSource()
+        StartupStreamPrebuffer.maxBytesOverride = 65536
+        StartupStreamPrebuffer.prewarm(url, headers)
+        assertArrayEquals(payload, readAll(StartupPrebufferDataSource(upstream, headers), DataSpec(Uri.parse(url))))
+
+        val matching = OpenSubtitlesHasher.compute(url, headers, httpClient)
+        assertEquals(OpenSubtitlesHasher.Result("0000000000030012", payload.size.toLong()), matching)
+        assertEquals(listOf("GET bytes=0-", "GET bytes=131072-196607"), requests.toList())
+
+        requests.clear()
+        val separate = OpenSubtitlesHasher.compute(url, mapOf("X-Profile" to "two"), httpClient)
+        assertEquals(matching, separate)
+        assertEquals(listOf("HEAD", "GET bytes=0-65535", "GET bytes=131072-196607"), requests.toList())
+    }
+
+    @Test
+    fun manualStartLeavesSpecializedLoadersInChargeOfTheirRequests() {
+        val settings = PlayerSettings()
+        val url = server.url("/movie.mp4").toString()
+        for (specialized in listOf(
+            settings.copy(vodCacheEnabled = true),
+            settings.copy(useParallelConnections = true),
+            settings.copy(internalPlayerEngine = InternalPlayerEngine.MVP_PLAYER),
+            settings.copy(internalPlayerEngine = InternalPlayerEngine.AUTO)
+        )) {
+            StartupStreamPrebuffer.prewarmDirectStart(url, emptyMap(), null, "video/mp4", specialized)
+            assertNull(StartupStreamPrebuffer.findEntry(url))
+        }
+        for (type in listOf(null, "application/x-mpegURL", "application/dash+xml")) {
+            StartupStreamPrebuffer.prewarmDirectStart(url, emptyMap(), null, type, settings)
+            assertNull(StartupStreamPrebuffer.findEntry(url))
+        }
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun slowManualStartDoesNotRestartTheConfirmedDownload() {
+        assertSingleSlowDownload(fromPicker = false)
+    }
+
+    @Test
+    fun confirmingAPickerDownloadKeepsTheOriginalRequestEvenOnASlowServer() {
+        assertSingleSlowDownload(fromPicker = true)
+    }
+
+    private fun assertSingleSlowDownload(fromPicker: Boolean) {
+        val payload = testPayload(512)
+        server.enqueue(
+            MockResponse().setHeader("Content-Type", "video/mp4")
+                .setHeadersDelay(1_800, TimeUnit.MILLISECONDS)
+                .setBody(Buffer().write(payload))
+        )
+        server.enqueue(MockResponse().setResponseCode(500))
+        val url = server.url("/slow.mp4").toString()
+        if (fromPicker) StartupStreamPrebuffer.prewarm(url)
+        StartupStreamPrebuffer.prewarmDirectStart(url, emptyMap(), null, "video/mp4", PlayerSettings())
+        val upstream = OkHttpDataSource.Factory(httpClient).createDataSource()
+        val bytes = readAll(StartupPrebufferDataSource(upstream), DataSpec(Uri.parse(url)))
+        assertArrayEquals(payload, bytes)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun interruptingThePlayerWhileWaitingForHeadersDoesNotReopenTheFile() {
+        assertInterruptedLoad { source, spec -> source.open(spec) }
+    }
+
+    @Test
+    fun interruptingAnArrayReadDoesNotReopenTheFile() {
+        assertInterruptedLoad(waitForBody = true) { source, _ -> source.read(ByteArray(1), 0, 1) }
+    }
+
+    @Test
+    fun interruptingAByteBufferReadDoesNotReopenTheFile() {
+        assertInterruptedLoad(waitForBody = true) { source, _ -> source.read(java.nio.ByteBuffer.allocate(1), 1) }
+    }
+
+    private fun assertInterruptedLoad(
+        waitForBody: Boolean = false,
+        load: (StartupPrebufferDataSource, DataSpec) -> Unit
+    ) {
+        val response = MockResponse().setHeader("Content-Type", "video/mp4").setBody("payload")
+        if (waitForBody) response.setBodyDelay(500, TimeUnit.MILLISECONDS)
+        else response.setHeadersDelay(500, TimeUnit.MILLISECONDS)
+        server.enqueue(response)
+        val url = server.url("/interrupt.mp4").toString()
+        val upstream = object : DataSource by OkHttpDataSource.Factory(httpClient).createDataSource() {
+            override fun open(dataSpec: DataSpec): Long = error("Interrupted playback reopened the file")
+        }
+        val source = StartupPrebufferDataSource(upstream)
+        val spec = DataSpec(Uri.parse(url))
+        StartupStreamPrebuffer.prewarm(url)
+        assertNotNull(server.takeRequest(2, TimeUnit.SECONDS))
+        try {
+            if (waitForBody) source.open(spec)
+            Thread.currentThread().interrupt()
+            load(source, spec)
+            error("Reader did not stop on interrupt")
+        } catch (_: java.io.InterruptedIOException) {
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally {
+            Thread.interrupted()
+            source.close()
+        }
     }
 
     @Test

@@ -17,6 +17,13 @@ import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
 
+/** Catalog order, visibility and titles follow the same profile as the add-ons.
+ * The profile details can arrive after the active ID on a cold launch. */
+internal fun ProfileManager.addonProfileId(): Flow<Int> =
+    combine(activeProfileId, profiles) { id, available ->
+        if (available.firstOrNull { it.id == id }?.usesPrimaryAddons == true) 1 else id
+    }.distinctUntilChanged()
+
 @Singleton
 @OptIn(ExperimentalCoroutinesApi::class)
 class AddonPreferences @Inject constructor(
@@ -35,13 +42,7 @@ class AddonPreferences @Inject constructor(
     private fun store(profileId: Int = effectiveProfileId()) =
         factory.get(profileId, FEATURE)
 
-    private val effectiveProfileIdFlow: Flow<Int> = combine(
-        profileManager.activeProfileId,
-        profileManager.profiles
-    ) { activeProfileId, profiles ->
-        val activeProfile = profiles.firstOrNull { it.id == activeProfileId }
-        if (activeProfile?.usesPrimaryAddons == true) 1 else activeProfileId
-    }.distinctUntilChanged()
+    private val effectiveProfileIdFlow = profileManager.addonProfileId()
 
     private val gson = Gson()
     private val stringListType = object : TypeToken<List<String>>() {}.type

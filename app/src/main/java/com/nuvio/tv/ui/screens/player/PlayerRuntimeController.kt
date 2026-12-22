@@ -284,21 +284,16 @@ class PlayerRuntimeController(
             }
         }
         mediaSourceFactory.logVodCacheStats()
-        releaseProcessWideReferences()
+        clearVodCachePlayhead()
         mediaSourceFactory.evictCachedSession()
         releasePlayer()
         playerSession.close()
     }
 
-    // These are process wide, so without this the exited player stays reachable until the next one
-    // replaces them; the identity checks keep a player that has already started from losing its own.
-    private fun releaseProcessWideReferences() {
+    // A replacement player may already own the process-wide provider.
+    private fun clearVodCachePlayhead() {
         if (PlayerMediaSourceFactory.vodCachePlayheadBytesProvider === vodCachePlayheadBytesProvider) {
             PlayerMediaSourceFactory.vodCachePlayheadBytesProvider = null
-        }
-        val ownAllocator = _loadControl?.allocator
-        if (ownAllocator != null && NuvioExoPlayerPerformanceHelper.liveAllocator === ownAllocator) {
-            NuvioExoPlayerPerformanceHelper.liveAllocator = null
         }
     }
 
@@ -887,8 +882,7 @@ class PlayerRuntimeController(
     fun onCleared() {
         playerSession.close()
         stopServerPlayback()
-        // Before releasePlayer(): it drops _loadControl, which identifies this player's allocator.
-        releaseProcessWideReferences()
+        clearVodCachePlayhead()
         releasePlayer()
         stopTorrentStream()
         torrentService.shutdown()

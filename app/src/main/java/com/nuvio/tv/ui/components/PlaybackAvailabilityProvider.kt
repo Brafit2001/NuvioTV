@@ -15,12 +15,17 @@ import com.nuvio.tv.data.mediaserver.ServerRepository
 import com.nuvio.tv.data.mediaserver.ServerStreams
 import com.nuvio.tv.domain.repository.AddonRepository
 import com.nuvio.tv.domain.repository.MetaRepository
+import com.nuvio.tv.domain.repository.StreamRepository
 import com.nuvio.tv.ui.screens.home.ContinueWatchingItem
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 internal val LocalPlaybackAvailability = compositionLocalOf { PlaybackAvailability() }
@@ -31,7 +36,8 @@ internal class PlaybackAvailabilityViewModel @Inject constructor(
     pluginDataStore: PluginDataStore,
     metaRepository: MetaRepository,
     serverRepository: ServerRepository,
-    serverStreams: ServerStreams
+    serverStreams: ServerStreams,
+    private val streams: dagger.Lazy<StreamRepository>
 ) : ViewModel() {
     private val enabledScrapers = if (AppFeaturePolicy.pluginsEnabled) {
         combine(pluginDataStore.scrapers, pluginDataStore.pluginsEnabled) { scrapers, enabled ->
@@ -54,13 +60,32 @@ internal class PlaybackAvailabilityViewModel @Inject constructor(
             serverStreams = serverStreams::canServe
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PlaybackAvailability())
+
+    /** A confirmed movie click can start the shared search while navigation creates the picker.
+     * The repository owns the session after its first emission, including when it is still loading.
+     * Checking availability or moving focus must never execute a provider. */
+    fun startMovieSearch(type: String, videoId: String) {
+        viewModelScope.launch(Dispatchers.Default) {
+            try {
+                val repository = streams.get()
+                repository.setLocalPluginSearchPaused(false)
+                repository.getStreamsFromAllAddons(type, videoId).first()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // StreamScreen owns retries and errors, including a failed configuration read.
+            }
+        }
+    }
 }
 
 @Composable
-internal fun PlaybackAvailabilityProvider(content: @Composable () -> Unit) {
+internal fun PlaybackAvailabilityProvider(content: @Composable ((String, String) -> Unit) -> Unit) {
     val viewModel: PlaybackAvailabilityViewModel = hiltViewModel()
     val availability by viewModel.availability.collectAsStateWithLifecycle()
-    CompositionLocalProvider(LocalPlaybackAvailability provides availability, content = content)
+    CompositionLocalProvider(LocalPlaybackAvailability provides availability) {
+        content(viewModel::startMovieSearch)
+    }
 }
 
 internal fun PlaybackAvailability.canStream(item: ContinueWatchingItem): Boolean = when (item) {

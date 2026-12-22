@@ -28,6 +28,7 @@ import com.nuvio.tv.domain.model.CatalogDescriptor
 import com.nuvio.tv.domain.model.CatalogRow
 import com.nuvio.tv.domain.model.Collection
 import com.nuvio.tv.domain.model.ContinueWatchingSortMode
+import com.nuvio.tv.domain.model.HomeLayout
 import com.nuvio.tv.domain.model.LibraryEntryInput
 import com.nuvio.tv.domain.model.ListMembershipChanges
 import com.nuvio.tv.domain.model.Meta
@@ -237,7 +238,7 @@ class HomeViewModel @Inject constructor(
     internal var customCatalogTitles: Map<String, String> = emptyMap()
     internal var currentHeroCatalogKeys: List<String> = emptyList()
     internal var catalogUpdateJob: Job? = null
-    internal var hasRenderedFirstCatalog = false
+    private var catalogRowsDirty = false
     internal val catalogLoadSemaphore = Semaphore(MAX_CATALOG_LOAD_CONCURRENCY)
     internal var pendingCatalogLoads = 0
     internal val activeCatalogLoadJobs = mutableSetOf<Job>()
@@ -262,7 +263,6 @@ class HomeViewModel @Inject constructor(
     internal var lastHeroEnrichmentSignature: String? = null
     internal var lastHeroEnrichedItems: List<MetaPreview> = emptyList()
     internal var heroItemOrder: List<String> = emptyList()
-    internal val modernCarouselRowBuildCache = ModernCarouselRowBuildCache()
     internal val prefetchedExternalMetaIds: MutableSet<String> = Collections.newSetFromMap(createLruMap(MAX_PREFETCH_CACHE_SIZE))
     internal val backgroundMetaPrefetchedIds: MutableSet<String> = Collections.newSetFromMap(createLruMap(MAX_PREFETCH_CACHE_SIZE))
     internal val externalMetaPrefetchInFlightIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -367,22 +367,19 @@ class HomeViewModel @Inject constructor(
             profileManager.activeProfileReady.first { it }
             observeLayoutPreferences()
             observeModernHomePresentation()
+            observeCollections()
+            observeInstalledAddons()
             loadContinueWatching()
-            watchedSeriesStateHolder.loadFromDisk()
             observeExternalMetaPrefetchPreference()
             observeContinueWatchingSortMode()
-            loadHomeCatalogOrderPreference()
-            loadFollowAddonsOrder()
-            loadDisabledHomeCatalogPreference()
-            loadCustomCatalogTitles()
             observeLibraryState()
             observeTmdbSettings()
             observeMdbListSettings()
             observeBlurUnwatchedEpisodes()
             observeProgressSourceChanges()
-            observeCollections()
-            observeInstalledAddons()
             observeManualAddonRefresh()
+            // Badge hydration is independent of the catalog and layout subscriptions.
+            watchedSeriesStateHolder.loadFromDisk()
 
             // Clear CW state when profile changes so items don't leak between profiles.
             var previousProfileId = profileManager.activeProfileId.value
@@ -408,9 +405,7 @@ class HomeViewModel @Inject constructor(
                     cwEnrichedInProgressOverlay.clear()
                     cwLastBadgeEpisodeKeys = emptySet()
                     cwLastShowIdSiblings = emptyMap()
-                    _uiState.update {
-                        it.copy(layoutPreferencesReady = false, continueWatchingItems = emptyList())
-                    }
+                    _uiState.update { it.copy(continueWatchingItems = emptyList()) }
                     clearFocusState()
                     _gridFocusState.value = HomeScreenFocusState()
                     // Reset so the new profile's pipeline signals first completion correctly.
@@ -591,14 +586,6 @@ class HomeViewModel @Inject constructor(
     fun onItemFocus(item: MetaPreview) = onItemFocusPipeline(item)
 
     fun preloadAdjacentItem(item: MetaPreview) = preloadAdjacentItemPipeline(item)
-
-    private fun loadHomeCatalogOrderPreference() = loadHomeCatalogOrderPreferencePipeline()
-
-    private fun loadFollowAddonsOrder() = loadFollowAddonsOrderPipeline()
-
-    private fun loadDisabledHomeCatalogPreference() = loadDisabledHomeCatalogPreferencePipeline()
-
-    private fun loadCustomCatalogTitles() = loadCustomCatalogTitlesPipeline()
 
     private fun observeTmdbSettings() = observeTmdbSettingsPipeline()
 
@@ -867,24 +854,33 @@ class HomeViewModel @Inject constructor(
         loadMoreCatalogItemsPipeline(catalogId, addonId, type)
 
     internal fun scheduleUpdateCatalogRows() {
-        catalogUpdateJob?.cancel()
+        // Bound the wait from the *first* arrival. Restarting a debounce for every
+        // result can starve the first row when many sources finish in succession.
+        catalogRowsDirty = true
+        if (catalogUpdateJob?.isActive == true) return
         catalogUpdateJob = viewModelScope.launch {
-            val debounceMs = when {
-                // First render: use a moderate debounce so near-simultaneous
-                // catalog arrivals are batched into a single heavy update pass.
-                !hasRenderedFirstCatalog && hasAnyCatalogRows() -> {
-                    hasRenderedFirstCatalog = true
-                    150L
+            while (catalogRowsDirty) {
+                val state = _uiState.value
+                val starting = state.catalogRows.none { it.items.isNotEmpty() }
+                val waitMs = when {
+                    starting || state.homeRows.firstOrNull() is HomeRow.PlaceholderCatalog -> 16L
+                    pendingCatalogLoads > 3 -> 120L
+                    pendingCatalogLoads > 0 -> 64L
+                    else -> 32L
                 }
-                // During bulk loading, batch aggressively — placeholders are
-                // already visible so the user won't notice the delay.
-                pendingCatalogLoads > 8 -> 300L
-                pendingCatalogLoads > 3 -> 250L
-                pendingCatalogLoads > 0 -> 200L
-                else -> 80L
+                delay(waitMs)
+                // A lower row can win the first request by one frame. Give the
+                // configured top row two more frames before building the wrong
+                // hero and starting a screenful of posters that will be discarded.
+                val waitingForTopRow = starting && synchronized(catalogStateLock) {
+                    val top = catalogOrder.firstOrNull()
+                    catalogsMap.isNotEmpty() && placeholderDescriptors.any { it.catalogKey == top }
+                }
+                if (waitingForTopRow) delay(32L)
+                // Anything arriving while the snapshot is built needs a second pass.
+                catalogRowsDirty = false
+                updateCatalogRows()
             }
-            delay(debounceMs)
-            updateCatalogRows()
         }
     }
 
@@ -958,15 +954,10 @@ class HomeViewModel @Inject constructor(
     private fun heroEnrichmentSignature(items: List<MetaPreview>, settings: TmdbSettings): String =
         heroEnrichmentSignaturePipeline(items, settings)
 
-    /**
-     * Saves the current focus and scroll state for restoration when returning to this screen.
-     */
-    // When true, the next saveFocusState call is suppressed and the flag
-    // is reset.  Used during layout switches to prevent the outgoing
-    // layout's onDispose from poisoning the incoming layout's focus state.
-    internal var suppressFocusSave: Boolean = false
-
+    /** Save only the active layout. When Home is already off screen during a
+     * layout change, the next disposal belongs to the new layout. */
     fun saveFocusState(
+        layout: HomeLayout,
         verticalScrollIndex: Int,
         verticalScrollOffset: Int,
         focusedRowKey: String?,
@@ -976,11 +967,8 @@ class HomeViewModel @Inject constructor(
         focusedRowIndex: Int = 0,
         focusedItemIndex: Int = 0
     ) {
-        if (suppressFocusSave) {
-            suppressFocusSave = false
-            return
-        }
-        val nextState = _focusState.value.copy(
+        if (_uiState.value.homeLayout != layout) return
+        _focusState.value = _focusState.value.copy(
             verticalScrollIndex = verticalScrollIndex,
             verticalScrollOffset = verticalScrollOffset,
             focusedRowKey = focusedRowKey,
@@ -991,8 +979,7 @@ class HomeViewModel @Inject constructor(
             focusedItemIndex = focusedItemIndex,
             hasSavedFocus = true
         )
-        if (_focusState.value == nextState) return
-        _focusState.value = nextState
+        setLiveFocusedRowKey(focusedRowKey)
     }
 
     /**
@@ -1021,6 +1008,7 @@ class HomeViewModel @Inject constructor(
      */
     fun clearFocusState() {
         _focusState.value = HomeScreenFocusState()
+        liveFocusedRowKey = null
     }
 
     /**

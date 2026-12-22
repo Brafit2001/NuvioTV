@@ -5,22 +5,17 @@ import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.PressInteraction
-import androidx.compose.foundation.interaction.collectIsFocusedAsState
-import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
@@ -50,23 +45,16 @@ import androidx.tv.material3.LocalContentColor
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.contentColorFor
 import androidx.tv.material3.surfaceColorAtElevation
-import kotlinx.coroutines.launch
+import com.nuvio.tv.ui.theme.NuvioMotion
 
 /**
  * Drop-in replacement for tv-material `Card` as the home rows configure it: one [shape] and
- * [containerColor] for every state, no scale, [focusedBorder] while focused or pressed and
- * [focusedGlow] while focused (`CardDefaults.border(focusedBorder = ...)`,
- * `CardDefaults.glow(focusedGlow = ...)`, `CardDefaults.scale(focusedScale = 1f)`).
+ * [containerColor] for every state, [focusedBorder] while focused or pressed and
+ * [focusedGlow] and [focusedScale] while focused.
  *
- * It draws the same layers in the same order as tv-material's `Surface` (glow, z-index, border,
- * background, clip) and handles D-pad select, focus and semantics the same way. The difference is
- * where the focus animation is read: tv-material reads its animated z-index during composition,
- * so every focus change recomposes the old and the new card on each frame of that animation.
- * Here the same spring is only read while placing the card, so a focus change recomposes this
- * composable once.
- *
- * While [focusChromeHidden] is true the focused card shows neither border nor glow. It is read
- * only while focused, so unfocused cards don't recompose when it changes.
+ * A plain poster only reads focus at draw time. Cards that can overlap their neighbours
+ * also animate the z-index during placement and the scale in the graphics layer.
+ * [focusChromeHidden] suppresses the border and glow during fast scrolling.
  */
 @Composable
 fun LightweightCard(
@@ -77,54 +65,66 @@ fun LightweightCard(
     focusedBorder: Border = Border.None,
     focusedGlow: Glow = Glow.None,
     focusChromeHidden: State<Boolean>? = null,
+    focusedScale: Float = 1f,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val focused by interactionSource.collectIsFocusedAsState()
-    val pressed by interactionSource.collectIsPressedAsState()
-    val zIndex = animateFloatAsState(
-        targetValue = if (focused) FOCUSED_Z_INDEX else NON_FOCUSED_Z_INDEX,
-        label = "zIndex"
-    )
-    val chromeHidden = focused && focusChromeHidden?.value == true
-    val border = if ((focused || pressed) && !chromeHidden) focusedBorder else Border.None
-    val glow = if (focused && !pressed && !chromeHidden) focusedGlow else Glow.None
-    val glowColor = if (glow.elevationColor == MaterialTheme.colorScheme.surface) {
-        MaterialTheme.colorScheme.surfaceColorAtElevation(glow.elevation)
-    } else {
-        glow.elevationColor
+    val focused = remember { mutableStateOf(false) }
+    var pressed by remember { mutableStateOf(false) }
+    val glow = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && focusedGlow != Glow.None &&
+        focused.value && !pressed && focusChromeHidden?.value != true
+    ) {
+        val color = if (focusedGlow.elevationColor == MaterialTheme.colorScheme.surface) {
+            MaterialTheme.colorScheme.surfaceColorAtElevation(focusedGlow.elevation)
+        } else {
+            focusedGlow.elevationColor
+        }
+        CardGlowElement(shape, with(LocalDensity.current) { focusedGlow.elevation.toPx() }, color)
+    } else Modifier
+    val overlap = if (focusedScale == 1f && focusedGlow == Glow.None) Modifier else {
+        val zIndex = animateFloatAsState(
+            targetValue = if (focused.value) FOCUSED_Z_INDEX else NON_FOCUSED_Z_INDEX,
+            label = "zIndex"
+        )
+        val scale = if (focusedScale == 1f) null else animateFloatAsState(
+            targetValue = if (focused.value && !pressed) focusedScale else 1f,
+            animationSpec = if (pressed) NuvioMotion.quickTween() else NuvioMotion.focusTween(),
+            label = "posterScale"
+        )
+        Modifier.layout { measurable, constraints ->
+            val placeable = measurable.measure(constraints)
+            layout(placeable.width, placeable.height) {
+                if (scale == null) {
+                    placeable.place(0, 0, zIndex = zIndex.value)
+                } else {
+                    placeable.placeWithLayer(0, 0, zIndex = zIndex.value) {
+                        scaleX = scale.value
+                        scaleY = scale.value
+                    }
+                }
+            }
+        }
     }
-    val glowBlurRadiusPx = with(LocalDensity.current) { glow.elevation.toPx() }
-    val coroutineScope = rememberCoroutineScope()
-    val pressInteraction = remember { PressInteraction.Press(Offset.Zero) }
 
     CompositionLocalProvider(LocalContentColor provides contentColorFor(containerColor)) {
-        Box(
+        Column(
             modifier = modifier
                 .onFocusChanged {
-                    if (!it.isFocused && pressed) {
-                        coroutineScope.launch {
-                            interactionSource.emit(PressInteraction.Release(pressInteraction))
-                        }
-                    }
+                    focused.value = it.isFocused
+                    if (!it.isFocused) pressed = false
                 }
                 .onKeyEvent { keyEvent ->
                     val native = keyEvent.nativeKeyEvent
                     if (native.keyCode !in SELECT_KEY_CODES) return@onKeyEvent false
                     when (native.action) {
-                        AndroidKeyEvent.ACTION_DOWN -> if (native.repeatCount == 0) {
-                            coroutineScope.launch { interactionSource.emit(pressInteraction) }
-                        }
+                        AndroidKeyEvent.ACTION_DOWN -> if (native.repeatCount == 0) pressed = true
                         AndroidKeyEvent.ACTION_UP -> {
-                            coroutineScope.launch {
-                                interactionSource.emit(PressInteraction.Release(pressInteraction))
-                            }
+                            pressed = false
                             onClick()
                         }
                     }
                     true
                 }
-                .focusable(interactionSource = interactionSource)
+                .focusable()
                 .semantics(mergeDescendants = true) {
                     onClick {
                         onClick()
@@ -132,29 +132,20 @@ fun LightweightCard(
                     }
                     onLongClick { false }
                 }
+                .then(glow)
+                .then(overlap)
                 .then(
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        CardGlowElement(shape, glowBlurRadiusPx, glowColor)
-                    } else {
-                        Modifier
-                    }
+                    if (focusedBorder != Border.None) {
+                        CardBorderElement(shape, focusedBorder, focused, focusChromeHidden)
+                    } else Modifier
                 )
-                .layout { measurable, constraints ->
-                    val placeable = measurable.measure(constraints)
-                    layout(placeable.width, placeable.height) {
-                        placeable.place(0, 0, zIndex = zIndex.value)
-                    }
-                }
-                .then(if (border != Border.None) CardBorderElement(shape, border) else Modifier)
                 .background(containerColor, shape)
                 .graphicsLayer {
                     this.shape = shape
                     clip = true
                 },
-            propagateMinConstraints = true
-        ) {
-            Column(content = content)
-        }
+            content = content
+        )
     }
 }
 
@@ -256,25 +247,27 @@ private class CardGlowNode(
 
 private data class CardBorderElement(
     val shape: Shape,
-    val border: Border
+    val border: Border,
+    val focused: State<Boolean>,
+    val hidden: State<Boolean>?
 ) : ModifierNodeElement<CardBorderNode>() {
-    override fun create() = CardBorderNode(shape, border)
+    override fun create() = CardBorderNode(this)
 
     override fun update(node: CardBorderNode) {
-        node.shape = shape
-        node.border = border
+        node.config = this
     }
 }
 
 private class CardBorderNode(
-    var shape: Shape,
-    var border: Border
+    var config: CardBorderElement
 ) : DrawModifierNode, Modifier.Node() {
     private val outlineCache = OutlineCache()
     private var stroke: Stroke? = null
 
     override fun ContentDrawScope.draw() {
         drawContent()
+        val (shape, border, focused, hidden) = config
+        if (!focused.value || hidden?.value == true) return
         val borderShape = if (border.shape == DefaultBorderShape) shape else border.shape
         val strokeWidthPx = border.border.width.toPx()
         val outlineStroke = stroke?.takeIf { it.width == strokeWidthPx }

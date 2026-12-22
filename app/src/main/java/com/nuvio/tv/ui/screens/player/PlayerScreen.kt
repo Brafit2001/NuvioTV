@@ -546,12 +546,10 @@ fun PlayerScreen(
     }
 
     // Frame rate matching lifecycle.
-    val activity = LocalContext.current as? android.app.Activity
-    LaunchedEffect(activity) {
+    val activity = initialHostActivity
+    DisposableEffect(viewModel, activity) {
+        // The previous composition may have detached its host during this apply pass.
         viewModel.attachHostActivity(activity)
-        viewModel.startInitialPlaybackIfNeeded()
-    }
-    DisposableEffect(activity) {
         onDispose {
             viewModel.attachHostActivity(null)
         }

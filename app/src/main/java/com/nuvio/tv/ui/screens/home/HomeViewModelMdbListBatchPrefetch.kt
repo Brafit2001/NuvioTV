@@ -4,6 +4,7 @@ import androidx.lifecycle.viewModelScope
 import com.nuvio.tv.domain.model.MDBListRatings
 import com.nuvio.tv.domain.model.Meta
 import com.nuvio.tv.domain.model.MetaPreview
+import com.nuvio.tv.domain.model.isCatalogPlaceholderId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -43,38 +44,26 @@ internal fun HomeViewModel.onCatalogRowItemsChanged(rowKey: String) {
     }
 }
 
+/** All layouts use the same source rows, including their configured display order. */
+internal fun HomeUiState.ratingCandidatesForRow(focusedRowKey: String): List<MetaPreview> {
+    val rows = resolveVisibleHomeRows(homeRows, catalogRows)
+    val index = rows.indexOfFirst { it.stableRowKey == focusedRowKey }
+    if (index < 0) return emptyList()
+    return rows.subList(index, minOf(index + 2, rows.size))
+        .flatMap { (it as? HomeRow.Catalog)?.row?.items.orEmpty() }
+        .filterNot { it.id.isCatalogPlaceholderId() }
+}
+
 private suspend fun HomeViewModel.batchFetchRatingsForRowAndNext(focusedRowKey: String) {
     if (focusedRowKey == MODERN_CONTINUE_WATCHING_ROW_KEY ||
         focusedRowKey == MODERN_UPCOMING_ROW_KEY
     ) return
 
-    val allRows = _modernHomePresentation.value.rows.list
-    val focusedIdx = allRows.indexOfFirst { it.key == focusedRowKey }
-    if (focusedIdx < 0) return
-
-    val targetRowKeys = mutableListOf(focusedRowKey)
-    for (i in (focusedIdx + 1) until allRows.size) {
-        val nextRow = allRows[i]
-        if (nextRow.key != MODERN_CONTINUE_WATCHING_ROW_KEY &&
-            nextRow.key != MODERN_UPCOMING_ROW_KEY
-        ) {
-            targetRowKeys.add(nextRow.key)
-            break
-        }
+    val itemsToFetch = uiState.value.ratingCandidatesForRow(focusedRowKey).mapNotNull { meta ->
+        if (meta.id in mdbBatchNegativeIds) return@mapNotNull null
+        val current = findCatalogItemById(meta.id) ?: meta
+        current.takeIf { it.mdbListRatings == null }
     }
-
-    val itemsToFetch = mutableListOf<MetaPreview>()
-    for (rk in targetRowKeys) {
-        val carouselRow = allRows.firstOrNull { it.key == rk } ?: continue
-        for (carouselItem in carouselRow.items.list) {
-            val meta = carouselItem.metaPreview ?: continue
-            if (meta.id in mdbBatchNegativeIds) continue
-            val current = findCatalogItemById(meta.id)
-            if (current?.mdbListRatings != null) continue
-            itemsToFetch.add(current ?: meta)
-        }
-    }
-
     if (itemsToFetch.isEmpty()) return
     batchFetchRatingsForItems(itemsToFetch)
 }

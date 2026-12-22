@@ -2,6 +2,7 @@ package com.nuvio.tv.core.player
 
 import com.nuvio.tv.ui.screens.player.PlayerMediaSourceFactory
 import com.nuvio.tv.ui.screens.player.PlayerPlaybackNetworking
+import com.nuvio.tv.ui.screens.player.StartupStreamPrebuffer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -20,6 +21,7 @@ object OpenSubtitlesHasher {
 
     data class Result(val hash: String, val fileSize: Long)
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     suspend fun compute(
         url: String,
         headers: Map<String, String>,
@@ -27,11 +29,19 @@ object OpenSubtitlesHasher {
         knownFileSize: Long? = null
     ): Result? = withContext(Dispatchers.IO) {
         try {
-            val fileSize = getContentLength(url, headers, client, knownFileSize) ?: return@withContext null
+            // The player has often already received the size and opening 64 KiB.
+            // Reuse only a matching range-capable response, without delaying playback.
+            val opening = StartupStreamPrebuffer.findEntry(url, headers)?.takeIf {
+                it.acceptsRanges && it.totalLength > 0L &&
+                    (knownFileSize == null || knownFileSize <= 0L || knownFileSize == it.totalLength)
+            }
+            val fileSize = opening?.totalLength ?: getContentLength(url, headers, client, knownFileSize)
+                ?: return@withContext null
             if (fileSize < CHUNK_SIZE * 2) return@withContext null
 
             var hash = fileSize
-            hash += readChunkSum(url, headers, offset = 0, length = CHUNK_SIZE, client = client)
+            hash += opening?.copyPrefixIfReady(CHUNK_SIZE.toInt())?.let { chunkSum(it, it.size) }
+                ?: readChunkSum(url, headers, offset = 0, length = CHUNK_SIZE, client = client)
             hash += readChunkSum(url, headers, offset = fileSize - CHUNK_SIZE, length = CHUNK_SIZE, client = client)
 
             Result(
@@ -133,15 +143,16 @@ object OpenSubtitlesHasher {
                 if (n < 0) break
                 totalRead += n
             }
-            val fullLongs = totalRead / LONG_SIZE
-            var sum = 0L
-            var pos = 0
-            for (i in 0 until fullLongs) {
-                sum += buf.toLongLE(pos)
-                pos += LONG_SIZE
-            }
-            return sum
+            return chunkSum(buf, totalRead)
         }
+    }
+
+    private fun chunkSum(bytes: ByteArray, length: Int): Long {
+        var sum = 0L
+        for (i in 0 until length / LONG_SIZE) {
+            sum += bytes.toLongLE(i * LONG_SIZE)
+        }
+        return sum
     }
 
     private fun ByteArray.toLongLE(offset: Int = 0): Long {

@@ -55,6 +55,7 @@ class TrailerPlayerPool @Inject constructor(
     }
 
     private var _player: ExoPlayer? = null
+    private var playbackOwner: Any? = null
     private val yielded = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
     private val settingsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -122,11 +123,24 @@ class TrailerPlayerPool @Inject constructor(
         appliedMaxHeight = maxHeight
     }
 
+    // Two poster views can briefly coexist while the outgoing texture detaches.
+    // Only the view that set the current media may stop it on disposal.
+    internal fun claimPlayback(owner: Any) {
+        playbackOwner = owner
+    }
+
+    internal fun ownsPlayback(owner: Any) = playbackOwner === owner
+
+    internal fun stopIfCurrent(owner: Any) {
+        if (ownsPlayback(owner)) stop()
+    }
+
     /**
      * Stops playback and clears media but keeps the instance alive for reuse.
      * Call this when the trailer is no longer visible (poster lost focus, screen change).
      */
     fun stop() {
+        playbackOwner = null
         _player?.let { player ->
             runCatching {
                 player.playWhenReady = false
@@ -143,6 +157,7 @@ class TrailerPlayerPool @Inject constructor(
      */
     fun yield() {
         if (yielded.compareAndSet(false, true)) {
+            playbackOwner = null
             Log.d(TAG, "Yielding trailer player for detail playback")
             _isTrailerPlaying.value = false
             _player?.let { player ->
@@ -170,6 +185,7 @@ class TrailerPlayerPool @Inject constructor(
      */
     fun release() {
         if (released.compareAndSet(false, true)) {
+            playbackOwner = null
             _isTrailerPlaying.value = false
             _player?.let { player ->
                 runCatching { player.stop() }

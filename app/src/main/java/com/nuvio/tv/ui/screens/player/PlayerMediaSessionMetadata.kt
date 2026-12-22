@@ -1,11 +1,63 @@
 package com.nuvio.tv.ui.screens.player
 
+import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.util.BitmapLoader
+import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.MediaSession
+import coil3.executeBlocking
+import coil3.imageLoader
+import coil3.request.ErrorResult
+import coil3.request.ImageRequest
+import coil3.request.SuccessResult
+import coil3.request.allowHardware
+import coil3.size.Precision
+import coil3.size.Scale
+import coil3.toBitmap
+import com.google.common.util.concurrent.ListenableFuture
+import kotlin.math.roundToInt
+
+private const val MEDIA_ART_SIZE_PX = 512
+
+private fun Bitmap.asSessionArtwork(): Bitmap {
+    val longest = maxOf(width, height)
+    if (longest <= MEDIA_ART_SIZE_PX) return this
+    val scale = MEDIA_ART_SIZE_PX.toFloat() / longest
+    return Bitmap.createScaledBitmap(
+        this, (width * scale).roundToInt().coerceAtLeast(1), (height * scale).roundToInt().coerceAtLeast(1), true
+    )
+}
+
+/** Reuse Coil's poster cache for system controls. Keep Media3's artwork executor,
+ * last-result cache and support for embedded images and local URIs. */
+internal fun mediaSessionBitmapLoader(context: Context): BitmapLoader {
+    val fallback = DataSourceBitmapLoader(context)
+    return CacheBitmapLoader(object : BitmapLoader by fallback {
+        override fun loadBitmap(uri: Uri): ListenableFuture<Bitmap> {
+            if (uri.scheme != "https" && uri.scheme != "http") return fallback.loadBitmap(uri)
+            return DataSourceBitmapLoader.DEFAULT_EXECUTOR_SERVICE.get().submit<Bitmap> {
+                val request = ImageRequest.Builder(context)
+                    .data(uri.toString())
+                    .size(MEDIA_ART_SIZE_PX)
+                    .scale(Scale.FIT)
+                    // Reuse cached originals of other sizes. Bound the bitmap sent to Android below.
+                    .precision(Precision.INEXACT)
+                    .allowHardware(false)
+                    .build()
+                when (val result = context.imageLoader.executeBlocking(request)) {
+                    is SuccessResult -> result.image.toBitmap().asSessionArtwork()
+                    is ErrorResult -> throw result.throwable
+                }
+            }
+        }
+    })
+}
 
 /**
  * Builds a [MediaMetadata] from the current playback information so that
@@ -72,7 +124,7 @@ internal fun PlayerRuntimeController.updateMediaSessionMetadata() {
         val player = _exoPlayer
         if (player != null) {
             val current = player.currentMediaItem
-            if (current != null) {
+            if (current != null && (current.mediaMetadata != metadata || (mediaId != null && current.mediaId != mediaId))) {
                 val updated = current.buildUpon()
                     .apply {
                         mediaId?.let(::setMediaId)
@@ -109,7 +161,9 @@ internal fun PlayerRuntimeController.releaseMediaSession() {
 internal fun PlayerRuntimeController.installExoMediaSession(player: ExoPlayer) {
     releaseMediaSession()
     if (player.canAdvertiseSession()) {
-        currentMediaSession = MediaSession.Builder(context, SafeMediaSessionPlayer(player)).build()
+        currentMediaSession = MediaSession.Builder(context, SafeMediaSessionPlayer(player))
+            .setBitmapLoader(mediaSessionBitmapLoader(context))
+            .build()
         updateMediaSessionMetadata()
     }
 }
@@ -142,7 +196,9 @@ internal fun PlayerRuntimeController.installMpvMediaSession() {
             }
         )
         mpvMediaSessionPlayer = sessionPlayer
-        currentMediaSession = MediaSession.Builder(context, sessionPlayer).build()
+        currentMediaSession = MediaSession.Builder(context, sessionPlayer)
+            .setBitmapLoader(mediaSessionBitmapLoader(context))
+            .build()
         updateMediaSessionMetadata()
     }.onFailure { error ->
         releaseMediaSession()
