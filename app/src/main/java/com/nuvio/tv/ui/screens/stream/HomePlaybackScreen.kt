@@ -3,26 +3,25 @@ package com.nuvio.tv.ui.screens.stream
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -32,13 +31,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
-import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -55,6 +55,7 @@ import com.nuvio.tv.ui.screens.player.LoadingOverlay
 import com.nuvio.tv.ui.theme.NuvioMotion
 import com.nuvio.tv.ui.theme.NuvioTheme
 import com.nuvio.tv.ui.util.languageCodeToName
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun HomePlaybackScreen(
@@ -145,25 +146,34 @@ internal fun MovieAudioPicker(
         else -> AudioPickerBody.Loading
     }
     val enter = remember { MutableTransitionState(false) }.apply { targetState = true }
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        StreamBackdrop(state.backdrop ?: state.poster, isLoading = !finished)
+    val spacing = NuvioTheme.spacing
+    val inset = spacing.screen.overscanHorizontal
+    val background = NuvioTheme.colors.Background
+    Box(Modifier.fillMaxSize().background(background), contentAlignment = Alignment.BottomStart) {
+        StreamBackdropImage(state.backdrop ?: state.poster)
+        Box(Modifier.matchParentSize().background(Brush.verticalGradient(
+            0f to Color.Transparent,
+            0.3f to background.copy(alpha = 0.26f),
+            0.62f to background.copy(alpha = 0.82f),
+            1f to background
+        )))
         AnimatedVisibility(
             visibleState = enter,
             enter = fadeIn(NuvioMotion.mediumTween()) + scaleIn(NuvioMotion.mediumTween(), initialScale = 0.96f)
         ) {
             Column(
-                modifier = Modifier.width(420.dp).clip(RoundedCornerShape(NuvioTheme.radii.xl))
-                    .background(NuvioTheme.colors.BackgroundCard).padding(NuvioTheme.spacing.xl)
-                    .animateContentSize(NuvioMotion.mediumTween()),
-                verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md)
+                modifier = Modifier.fillMaxWidth().padding(bottom = spacing.screen.overscanVertical),
+                verticalArrangement = Arrangement.spacedBy(spacing.md)
             ) {
-                Text(state.title, style = MaterialTheme.typography.headlineSmall, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, color = NuvioTheme.colors.TextPrimary)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(R.string.essential_audio_language), color = NuvioTheme.colors.TextSecondary,
-                        modifier = Modifier.weight(1f))
-                    AnimatedVisibility(!finished, enter = fadeIn(), exit = fadeOut()) {
-                        LoadingIndicator(Modifier.size(NuvioTheme.spacing.xl))
+                Column(Modifier.padding(horizontal = inset), verticalArrangement = Arrangement.spacedBy(spacing.xs)) {
+                    Text(state.title, style = MaterialTheme.typography.headlineLarge, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, color = NuvioTheme.colors.TextPrimary)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(spacing.md)) {
+                        Text(stringResource(R.string.essential_audio_language), color = NuvioTheme.colors.TextSecondary,
+                            style = MaterialTheme.typography.titleMedium)
+                        AnimatedVisibility(!finished, enter = fadeIn(), exit = fadeOut()) {
+                            LoadingIndicator(Modifier.size(spacing.xl))
+                        }
                     }
                 }
                 AnimatedContent(
@@ -173,9 +183,10 @@ internal fun MovieAudioPicker(
                 ) { target ->
                     when (target) {
                         AudioPickerBody.Loading -> AudioChoicePlaceholders()
-                        AudioPickerBody.Choices -> LazyColumn(
-                            modifier = Modifier.heightIn(max = 230.dp),
-                            verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
+                        AudioPickerBody.Choices -> LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = inset, vertical = spacing.xs),
+                            horizontalArrangement = Arrangement.spacedBy(spacing.md)
                         ) {
                             itemsIndexed(choices, key = { _, choice -> choice.language }) { index, choice ->
                                 val resolution = when (choice.resolution) {
@@ -191,16 +202,19 @@ internal fun MovieAudioPicker(
                                 ) { onSelect(choice.language) }
                             }
                         }
-                        AudioPickerBody.Missing -> Column(verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md)) {
-                            Text(stringResource(R.string.movie_audio_missing), color = NuvioTheme.colors.TextSecondary)
+                        AudioPickerBody.Missing -> Column(
+                            modifier = Modifier.padding(horizontal = inset),
+                            verticalArrangement = Arrangement.spacedBy(spacing.md)
+                        ) {
+                            Text(stringResource(R.string.movie_audio_missing), color = NuvioTheme.colors.TextPrimary)
                             AudioOption(stringResource(R.string.play_manually), Modifier.focusRequester(manual), onClick = onManual)
                         }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md)) {
+                Row(Modifier.padding(horizontal = inset), horizontalArrangement = Arrangement.spacedBy(spacing.md)) {
                     AudioOption(stringResource(R.string.cw_action_go_to_details),
-                        Modifier.weight(1f).focusRequester(details), onClick = onDetails)
-                    AudioOption(stringResource(R.string.action_close), Modifier.weight(1f), onClick = onBack)
+                        Modifier.focusRequester(details), secondary = true, onClick = onDetails)
+                    AudioOption(stringResource(R.string.action_close), secondary = true, onClick = onBack)
                 }
             }
         }
@@ -223,16 +237,20 @@ private enum class AudioPickerBody { Loading, Choices, Missing }
 
 private const val FOCUS_ATTEMPTS = 10
 
-/** Rows shaped like [AudioOption] so the dialog keeps its size until the languages arrive. */
+/** Chips shaped like [AudioOption] so the dialog keeps its size until the languages arrive. */
 @Composable
 private fun AudioChoicePlaceholders() {
     val shimmer = rememberPlaceholderShimmerOffsetState("audio_choice_placeholder")
-    Column(verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)) {
-        repeat(PLACEHOLDER_ROWS) {
+    val spacing = NuvioTheme.spacing
+    Row(
+        Modifier.padding(horizontal = spacing.screen.overscanHorizontal, vertical = spacing.xs),
+        horizontalArrangement = Arrangement.spacedBy(spacing.md)
+    ) {
+        repeat(PLACEHOLDER_COUNT) {
             Box(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(NuvioTheme.radii.md))
-                    .placeholderCardShimmer(shimmer, NuvioTheme.colors.BackgroundElevated)
-                    .padding(horizontal = NuvioTheme.spacing.lg, vertical = NuvioTheme.spacing.md)
+                Modifier.width(176.dp).clip(NuvioTheme.shapes.chip)
+                    .placeholderCardShimmer(shimmer, NuvioTheme.colors.SurfaceVariant)
+                    .padding(vertical = spacing.md)
             ) {
                 Text(" ", style = MaterialTheme.typography.titleMedium)
             }
@@ -240,18 +258,25 @@ private fun AudioChoicePlaceholders() {
     }
 }
 
-private const val PLACEHOLDER_ROWS = 3
+private const val PLACEHOLDER_COUNT = 3
 
 @Composable
 private fun AudioOption(
     label: String,
-    modifier: Modifier,
+    modifier: Modifier = Modifier,
     resolution: String = "",
+    secondary: Boolean = false,
     onFocused: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
-    val color = if (focused) NuvioTheme.colors.OnSecondary else NuvioTheme.colors.TextPrimary
+    val colors = NuvioTheme.colors
+    val spacing = NuvioTheme.spacing
+    val color = when {
+        focused -> colors.OnSecondary
+        secondary -> colors.TextSecondary
+        else -> colors.TextPrimary
+    }
     Card(
         onClick = onClick,
         modifier = modifier.onFocusChanged {
@@ -259,20 +284,30 @@ private fun AudioOption(
             if (it.isFocused) onFocused?.invoke()
         },
         colors = CardDefaults.colors(
-            containerColor = NuvioTheme.colors.BackgroundElevated,
+            containerColor = if (secondary) Color.Transparent else colors.SurfaceVariant,
             focusedContainerColor = NuvioTheme.colors.Secondary
         ),
         border = CardDefaults.border(focusedBorder = Border(
             border = NuvioTheme.focusRing.border(NuvioTheme.spacing.xxs),
-            shape = RoundedCornerShape(NuvioTheme.radii.md)
+            shape = NuvioTheme.shapes.chip
         )),
-        shape = CardDefaults.shape(shape = RoundedCornerShape(NuvioTheme.radii.md)),
+        shape = CardDefaults.shape(shape = NuvioTheme.shapes.chip),
         scale = CardDefaults.scale(focusedScale = 1.02f)
     ) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = NuvioTheme.spacing.lg, vertical = NuvioTheme.spacing.md),
-            horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(label, color = color, style = MaterialTheme.typography.titleMedium)
-            if (resolution.isNotEmpty()) Text(resolution, color = color, style = MaterialTheme.typography.titleMedium)
+        Row(
+            Modifier.padding(horizontal = spacing.lg, vertical = if (secondary) spacing.sm else spacing.md),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(spacing.md)
+        ) {
+            Text(label, color = color, maxLines = 1,
+                style = if (secondary) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium)
+            if (resolution.isNotEmpty()) {
+                Text(
+                    resolution, color = color, style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.border(spacing.hairline, color.copy(alpha = 0.35f), NuvioTheme.shapes.badge)
+                        .padding(horizontal = spacing.xs, vertical = spacing.xxs)
+                )
+            }
         }
     }
 }

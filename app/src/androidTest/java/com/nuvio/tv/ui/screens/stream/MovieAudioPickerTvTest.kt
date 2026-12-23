@@ -40,11 +40,34 @@ class MovieAudioPickerTvTest {
             choices = listOf(MovieAudioChoice("en", 2160, emptyList()), MovieAudioChoice("es", 720, emptyList()))
         }
         compose.onNodeWithText("4K").assertIsDisplayed()
-        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
         compose.runOnIdle { choices = choices.map { if (it.language == "es") it.copy(resolution = 1080) else it } }
         compose.onNodeWithText("1080p").assertIsDisplayed()
         press(KeyEvent.KEYCODE_DPAD_CENTER)
         compose.runOnIdle { assertEquals("es", selected) }
+    }
+
+    @Test fun remoteScrollsToLastLanguageAndBackToActions() {
+        val choices = listOf("en", "es", "es-419", "fr", "it", "de", "ja", "pt-br").map {
+            MovieAudioChoice(it, 1080, emptyList())
+        }
+        var action = ""
+        compose.setContent {
+            NuvioTheme {
+                MovieAudioPicker(StreamScreenUiState(title = "Interstellar"), choices, true,
+                    { action = "details" }, { action = "close" }, {}) { action = it }
+            }
+        }
+        repeat(choices.lastIndex) { press(KeyEvent.KEYCODE_DPAD_RIGHT) }
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle { assertEquals("pt-br", action) }
+        repeat(choices.lastIndex) { press(KeyEvent.KEYCODE_DPAD_LEFT) }
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle { assertEquals("details", action) }
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.runOnIdle { assertEquals("close", action) }
     }
 
     @Test fun unknownAudioDefaultsToManualAndKeepsDetailsReachable() {

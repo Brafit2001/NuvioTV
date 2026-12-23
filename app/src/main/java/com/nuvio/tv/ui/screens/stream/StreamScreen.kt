@@ -576,16 +576,6 @@ internal fun StreamBackdrop(
     isLoading: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val context = LocalContext.current
-    val backgroundColor = NuvioTheme.colors.Background
-    val backdropModel = remember(context, backdrop) {
-        backdrop?.let { image ->
-            ImageRequest.Builder(context)
-                .data(image)
-                .crossfade(false)
-                .build()
-        }
-    }
     val imageAlpha by animateFloatAsState(
         targetValue = if (isLoading) 0.7f else 0.5f,
         animationSpec = tween(500),
@@ -594,24 +584,28 @@ internal fun StreamBackdrop(
 
     // No offscreen layer: the image and gradient only use source-over, so the result is identical.
     Box(modifier = modifier.fillMaxSize()) {
-        // Backdrop image
-        if (backdropModel != null) {
-            AsyncImage(
-                model = backdropModel,
-                contentDescription = null,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { alpha = imageAlpha },
-                contentScale = ContentScale.Crop,
-                alignment = Alignment.TopEnd
-            )
-        }
-
+        StreamBackdropImage(backdrop, Modifier.graphicsLayer { alpha = imageAlpha })
         StreamGradientLayer(
-            bgColor = backgroundColor,
+            bgColor = NuvioTheme.colors.Background,
             modifier = Modifier.fillMaxSize()
         )
     }
+}
+
+@Composable
+internal fun StreamBackdropImage(backdrop: String?, modifier: Modifier = Modifier) {
+    if (backdrop == null) return
+    val context = LocalContext.current
+    val model = remember(context, backdrop) {
+        ImageRequest.Builder(context).data(backdrop).crossfade(false).build()
+    }
+    AsyncImage(
+        model = model,
+        contentDescription = null,
+        modifier = modifier.fillMaxSize(),
+        contentScale = ContentScale.Crop,
+        alignment = Alignment.TopEnd
+    )
 }
 
 @Composable
