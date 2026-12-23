@@ -990,8 +990,9 @@ class InAppYouTubeExtractor internal constructor(
             val request = Request.Builder()
                 .url(url)
                 .get()
-                .header("Range", "bytes=0-0")
+                // headers() replaces everything set before it, so the range has to come last.
                 .headers(buildHeaders(DEFAULT_HEADERS))
+                .header("Range", "bytes=0-0")
                 .build()
             probeClient.newCall(request).execute().use { response ->
                 response.code == 200 || response.code == 206

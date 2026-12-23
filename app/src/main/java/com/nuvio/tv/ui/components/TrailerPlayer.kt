@@ -48,6 +48,12 @@ import android.view.TextureView
 import com.nuvio.tv.R
 import kotlinx.coroutines.delay
 
+private class PosterTrailerSession {
+    val owner = Any()
+    var stopped = false
+    var generation = 0
+}
+
 /** Pause and hide immediately, then detach the TextureView after the focus change is drawn. */
 @Composable
 internal fun PosterTrailer(
@@ -61,21 +67,30 @@ internal fun PosterTrailer(
     overscanZoom: Float = 1f
 ) {
     var retained by remember { mutableStateOf<Pair<String, String?>?>(null) }
+    val session = remember { PosterTrailerSession() }
+    val pool = LocalTrailerPlayerPool.current
     val visible = !trailerUrl.isNullOrBlank()
     val source = if (visible) {
         val current = remember(trailerUrl, trailerAudioUrl) { trailerUrl to trailerAudioUrl }
         SideEffect { retained = current }
+        if (session.stopped) {
+            // Focus came back after the media was cleared: prepare it again.
+            session.stopped = false
+            session.generation++
+        }
         current
     } else {
         val last = retained ?: return
         // Leaving this branch cancels the pending detach if focus comes straight back.
         LaunchedEffect(Unit) {
             repeat(2) { withFrameNanos {} }
+            session.stopped = true
+            pool?.stopAndAwaitIdle(session.owner)
             retained = null
         }
         last
     }
-    key(source.first) {
+    key(source.first, session.generation) {
         TrailerPlayer(
             trailerUrl = source.first,
             trailerAudioUrl = source.second,
@@ -86,7 +101,8 @@ internal fun PosterTrailer(
             onFirstFrameRendered = { if (visible) onFirstFrameRendered() },
             cropToFill = cropToFill,
             overscanZoom = overscanZoom,
-            modifier = modifier.graphicsLayer { alpha = if (visible) 1f else 0f }
+            modifier = modifier.graphicsLayer { alpha = if (visible) 1f else 0f },
+            owner = session.owner
         )
     }
 }
@@ -112,7 +128,8 @@ fun TrailerPlayer(
     modifier: Modifier = Modifier,
     enter: EnterTransition = fadeIn(animationSpec = tween(800)),
     exit: ExitTransition = fadeOut(animationSpec = tween(500)),
-    trailerPlayerPool: TrailerPlayerPool? = null
+    trailerPlayerPool: TrailerPlayerPool? = null,
+    owner: Any? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -141,7 +158,7 @@ fun TrailerPlayer(
 
     // Resolve pool: explicit parameter > CompositionLocal
     val resolvedPool = trailerPlayerPool ?: LocalTrailerPlayerPool.current
-    val playbackOwner = remember(resolvedPool) { Any() }
+    val playbackOwner = remember(resolvedPool, owner) { owner ?: Any() }
 
     // Use the shared pool instance instead of creating a new ExoPlayer per focus.
     // The pool keeps one ExoPlayer alive across poster focus changes, eliminating

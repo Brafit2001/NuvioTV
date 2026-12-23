@@ -22,7 +22,9 @@ import coil3.bitmapFactoryMaxParallelism
 import okio.Path.Companion.toOkioPath
 import com.nuvio.tv.core.diagnostics.SentryInitializer
 import com.nuvio.tv.core.image.StaleWhileRevalidateCacheStrategy
+import com.nuvio.tv.core.image.TmdbImageSizeInterceptor
 import com.nuvio.tv.core.runtime.PluginRuntimeHooks
+import com.nuvio.tv.core.runtime.UiSupportExecutors
 import com.nuvio.tv.core.startup.StartupGate
 import com.nuvio.tv.core.sync.StartupSyncService
 import com.nuvio.tv.core.sync.androidtv.AndroidTvChannelSyncService
@@ -162,6 +164,7 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
             .components {
                 add(CoalescingImageInterceptor())
                 add(CustomPosterFallbackInterceptor())
+                add(TmdbImageSizeInterceptor())
                 if (Build.VERSION.SDK_INT >= 28) {
                     add(AnimatedImageDecoder.Factory())
                 } else {
@@ -219,7 +222,10 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
             .precision(coil3.size.Precision.INEXACT)
             .allowHardware(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             .allowRgb565(imagePerformancePreferences.get().rgb565Enabled)
-            .bitmapFactoryMaxParallelism(if (MemoryBudget.isLowRamTier) 2 else 4)
+            .decoderCoroutineContext(UiSupportExecutors.imageDecoding)
+            .bitmapFactoryMaxParallelism(
+                if (MemoryBudget.isLowRamTier) 2 else UiSupportExecutors.IMAGE_DECODE_THREADS
+            )
             .build()
     }
 }

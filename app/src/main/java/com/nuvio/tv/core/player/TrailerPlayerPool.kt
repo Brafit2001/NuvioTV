@@ -17,6 +17,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -24,6 +25,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Application-scoped singleton that holds a single ExoPlayer instance dedicated to
@@ -52,6 +55,7 @@ class TrailerPlayerPool @Inject constructor(
         // rather than Media3's default (~144 MB for video + audio). Low-RAM sticks get the smallest.
         private const val LOW_RAM_TRAILER_BUFFER_MB = 48
         private const val TRAILER_BUFFER_MB = 100
+        private const val STOP_TIMEOUT_MS = 500L
     }
 
     private var _player: ExoPlayer? = null
@@ -149,6 +153,22 @@ class TrailerPlayerPool @Inject constructor(
             }
         }
         _isTrailerPlaying.value = false
+    }
+
+    /**
+     * Same as [stopIfCurrent], but returns once the playback thread has let go of the decoder.
+     * Detaching the video view before that blocks the main thread until it does.
+     */
+    internal suspend fun stopAndAwaitIdle(owner: Any) {
+        if (!ownsPlayback(owner)) return
+        val player = _player ?: return
+        stop()
+        withTimeoutOrNull(STOP_TIMEOUT_MS) {
+            suspendCancellableCoroutine { continuation ->
+                // Delivered on the playback thread, after the stop queued above.
+                player.createMessage { _, _ -> continuation.resume(Unit) }.send()
+            }
+        }
     }
 
     /**
