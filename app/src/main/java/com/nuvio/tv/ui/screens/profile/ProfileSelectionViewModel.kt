@@ -4,6 +4,8 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.nuvio.tv.core.profile.ProfileManager
+import com.nuvio.tv.core.startup.StartupGate
+import com.nuvio.tv.core.startup.getOffMain
 import com.nuvio.tv.core.sync.ProfileSettingsSyncService
 import com.nuvio.tv.core.sync.ProfileSyncService
 import com.nuvio.tv.core.sync.SetProfilePinResult
@@ -18,6 +20,7 @@ import com.nuvio.tv.domain.model.CosmeticEntitlement
 import com.nuvio.tv.domain.model.UserProfile
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -26,7 +29,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -45,11 +51,14 @@ sealed interface CreateProfileResult {
 @HiltViewModel
 class ProfileSelectionViewModel @Inject constructor(
     private val profileManager: ProfileManager,
-    private val profileSyncService: ProfileSyncService,
-    private val profileSettingsSyncService: ProfileSettingsSyncService,
-    private val avatarRepository: AvatarRepository,
-    private val profileBackgroundRepository: ProfileBackgroundRepository,
-    memberAccessRepository: MemberAccessRepository,
+    // Lazy: these pull in the Supabase client, which the picker doesn't need to be drawn or used.
+    private val profileSyncService: dagger.Lazy<ProfileSyncService>,
+    private val profileSettingsSyncService: dagger.Lazy<ProfileSettingsSyncService>,
+    private val avatarRepository: dagger.Lazy<AvatarRepository>,
+    private val profileBackgroundRepository: dagger.Lazy<ProfileBackgroundRepository>,
+    private val memberAccessRepository: dagger.Lazy<MemberAccessRepository>,
+    private val avatarUrlCache: ProfileAvatarUrlCache,
+    private val startupGate: StartupGate,
     private val profileLockStateDataStore: ProfileLockStateDataStore,
     private val themeDataStore: com.nuvio.tv.data.local.ThemeDataStore
 ) : ViewModel() {
@@ -62,18 +71,30 @@ class ProfileSelectionViewModel @Inject constructor(
     private val _avatarCatalog = MutableStateFlow<List<AvatarCatalogItem>>(emptyList())
     val avatarCatalog: StateFlow<List<AvatarCatalogItem>> = _avatarCatalog.asStateFlow()
 
-    val hasProfileAvatarAccess: StateFlow<Boolean> = memberAccessRepository.access
+    @Volatile
+    private var readyAvatarRepository: AvatarRepository? = null
+    private var backgroundJob: Job? = null
+
+    private val memberAccess = flow {
+        startupGate.await()
+        emitAll(memberAccessRepository.getOffMain().access)
+    }
+
+    val hasProfileAvatarAccess: StateFlow<Boolean> = memberAccess
         .map { access -> access.entitlements.includes(CosmeticEntitlement.PROFILE_AVATARS) }
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
-    val hasProfileBackgroundAccess: StateFlow<Boolean> = memberAccessRepository.access
+    val hasProfileBackgroundAccess: StateFlow<Boolean> = memberAccess
         .map { access -> access.entitlements.includes(CosmeticEntitlement.PROFILE_BACKGROUNDS) }
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     val profileBackgroundCatalog: StateFlow<List<ProfileBackgroundCatalogItem>> = combine(
-        profileBackgroundRepository.catalog,
+        flow {
+            startupGate.await()
+            emitAll(profileBackgroundRepository.getOffMain().catalog)
+        },
         hasProfileBackgroundAccess
     ) { catalog, hasAccess -> if (hasAccess) catalog else emptyList() }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -101,16 +122,19 @@ class ProfileSelectionViewModel @Inject constructor(
     init {
         refreshProfilePinStates()
         viewModelScope.launch {
+            startupGate.await()
             hasProfileAvatarAccess.collectLatest { hasAccess ->
                 loadAvatarCatalog(hasAccess)
             }
         }
         viewModelScope.launch {
+            startupGate.await()
+            val repository = profileBackgroundRepository.getOffMain()
             hasProfileBackgroundAccess.collectLatest { hasAccess ->
                 if (hasAccess) {
-                    profileBackgroundRepository.ensureLoaded()
+                    repository.ensureLoaded()
                 } else {
-                    profileBackgroundRepository.invalidateCache()
+                    repository.invalidateCache()
                 }
             }
         }
@@ -140,7 +164,15 @@ class ProfileSelectionViewModel @Inject constructor(
 
     private suspend fun loadAvatarCatalog(hasMemberAccess: Boolean) {
         try {
-            _avatarCatalog.value = avatarRepository.getAvatarCatalog(hasMemberAccess)
+            val repository = avatarRepository.getOffMain()
+            val catalog = repository.getAvatarCatalog(hasMemberAccess)
+            readyAvatarRepository = repository
+            _avatarCatalog.value = catalog
+            avatarUrlCache.save(
+                profiles.value.mapNotNull { it.avatarId }.mapNotNull { avatarId ->
+                    repository.getAvatarImageUrl(avatarId, catalog)?.let { avatarId to it }
+                }.toMap()
+            )
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -150,15 +182,20 @@ class ProfileSelectionViewModel @Inject constructor(
 
     fun getAvatarImageUrl(avatarId: String?): String? {
         if (avatarId == null) return null
-        return avatarRepository.getAvatarImageUrl(avatarId, _avatarCatalog.value)
+        val repository = readyAvatarRepository ?: return avatarUrlCache.get(avatarId)
+        return repository.getAvatarImageUrl(avatarId, _avatarCatalog.value)
     }
 
     fun loadProfileBackground(id: String) {
-        if (hasProfileBackgroundAccess.value) profileBackgroundRepository.loadSelectedAndPreload(id)
+        backgroundJob?.cancel()
+        backgroundJob = viewModelScope.launch {
+            hasProfileBackgroundAccess.first { it }
+            profileBackgroundRepository.getOffMain().loadSelectedAndPreload(id)
+        }
     }
 
     fun preloadProfileBackgrounds() {
-        if (hasProfileBackgroundAccess.value) profileBackgroundRepository.preloadImages()
+        if (hasProfileBackgroundAccess.value) profileBackgroundRepository.get().preloadImages()
     }
 
     var isSelectingProfile = false
@@ -200,9 +237,9 @@ class ProfileSelectionViewModel @Inject constructor(
                     avatarId = avatarId
                 )
                 if (profile != null) {
-                    profileSyncService.pushToRemote()
+                    profileSyncService.getOffMain().pushToRemote()
                     val copyResult = copyFromProfileId?.let { sourceProfileId ->
-                        profileSettingsSyncService.copyProfileSetup(
+                        profileSettingsSyncService.getOffMain().copyProfileSetup(
                             sourceProfileId = sourceProfileId,
                             targetProfileId = profile.id,
                             copyProviderCredentials = copyProviderCredentials
@@ -235,7 +272,7 @@ class ProfileSelectionViewModel @Inject constructor(
         viewModelScope.launch {
             _isCopyingSettings.value = true
             val result = try {
-                profileSettingsSyncService.copyProfileSetup(
+                profileSettingsSyncService.getOffMain().copyProfileSetup(
                     sourceProfileId = sourceProfileId,
                     targetProfileId = targetProfileId,
                     copyProviderCredentials = copyProviderCredentials
@@ -252,7 +289,7 @@ class ProfileSelectionViewModel @Inject constructor(
         viewModelScope.launch {
             _isSaving.value = true
             profileManager.updateProfile(profile)
-            profileSyncService.pushToRemote()
+            profileSyncService.getOffMain().pushToRemote()
             refreshProfilePinStates()
             _isSaving.value = false
         }
@@ -261,17 +298,18 @@ class ProfileSelectionViewModel @Inject constructor(
     fun deleteProfile(id: Int) {
         viewModelScope.launch {
             profileManager.deleteProfile(id)
-            profileSyncService.deleteProfileData(id)
-            profileSyncService.pushToRemote()
+            profileSyncService.getOffMain().deleteProfileData(id)
+            profileSyncService.getOffMain().pushToRemote()
             refreshProfilePinStates()
         }
     }
 
     fun refreshProfilePinStates() {
         viewModelScope.launch {
+            startupGate.await()
             var attempt = 0
             while (attempt < 4) {
-                val result = profileSyncService.pullProfileLockStates()
+                val result = profileSyncService.getOffMain().pullProfileLockStates()
                 if (result.isSuccess) {
                     profileLockStateDataStore.replaceAll(result.getOrNull().orEmpty())
                     return@launch
@@ -300,7 +338,7 @@ class ProfileSelectionViewModel @Inject constructor(
         if (_isPinOperationInProgress.value) return
         viewModelScope.launch {
             _isPinOperationInProgress.value = true
-            val result = profileSyncService.setProfilePin(profileId, pin, currentPin)
+            val result = profileSyncService.getOffMain().setProfilePin(profileId, pin, currentPin)
             // Server reporting CurrentPinRequired means a PIN exists remotely —
             // reconcile local cache so we never forget it again.
             if (result is SetProfilePinResult.Success || result is SetProfilePinResult.CurrentPinRequired) {
@@ -315,7 +353,7 @@ class ProfileSelectionViewModel @Inject constructor(
         if (_isPinOperationInProgress.value) return
         viewModelScope.launch {
             _isPinOperationInProgress.value = true
-            val success = profileSyncService.clearProfilePin(profileId, currentPin).isSuccess
+            val success = profileSyncService.getOffMain().clearProfilePin(profileId, currentPin).isSuccess
             if (success) {
                 profileLockStateDataStore.setPinEnabled(profileId, false)
             }
@@ -328,7 +366,7 @@ class ProfileSelectionViewModel @Inject constructor(
         if (_isPinOperationInProgress.value) return
         viewModelScope.launch {
             _isPinOperationInProgress.value = true
-            val result = profileSyncService.verifyProfilePin(profileId, pin)
+            val result = profileSyncService.getOffMain().verifyProfilePin(profileId, pin)
             _isPinOperationInProgress.value = false
             onComplete(result)
         }

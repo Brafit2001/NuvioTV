@@ -12,6 +12,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -56,6 +57,18 @@ class ProfileManager @Inject constructor(
         .stateIn(scope, SharingStarted.Eagerly, listOf(
             UserProfile(id = 1, name = context.getString(R.string.profile_default_name, 1), avatarColorHex = "#1E88E5")
         ))
+
+    /**
+     * Whether a launch stops at the profile picker, or null until the stored settings are read.
+     * Read from one source so the defaults of the flows above are never mistaken for stored values.
+     */
+    val opensPickerOnLaunch: StateFlow<Boolean?> = combine(
+        profileDataStore.profilesList,
+        profileDataStore.hasEverSelectedProfile,
+        profileDataStore.rememberLastProfileEnabled
+    ) { profiles, hasEverSelected, rememberLast ->
+        opensProfilePickerOnLaunch(profiles.size, hasEverSelected, rememberLast)
+    }.stateIn(scope, SharingStarted.Eagerly, null)
 
     val activeProfile: UserProfile?
         get() = profiles.value.find { it.id == activeProfileId.value }
@@ -174,3 +187,9 @@ class ProfileManager @Inject constructor(
         }
     }
 }
+
+internal fun opensProfilePickerOnLaunch(
+    profileCount: Int,
+    hasEverSelectedProfile: Boolean,
+    rememberLastProfile: Boolean
+): Boolean = profileCount > 1 && !(rememberLastProfile && hasEverSelectedProfile)

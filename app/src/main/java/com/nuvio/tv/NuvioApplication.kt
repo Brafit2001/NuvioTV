@@ -23,6 +23,7 @@ import okio.Path.Companion.toOkioPath
 import com.nuvio.tv.core.diagnostics.SentryInitializer
 import com.nuvio.tv.core.image.StaleWhileRevalidateCacheStrategy
 import com.nuvio.tv.core.runtime.PluginRuntimeHooks
+import com.nuvio.tv.core.startup.StartupGate
 import com.nuvio.tv.core.sync.StartupSyncService
 import com.nuvio.tv.core.sync.androidtv.AndroidTvChannelSyncService
 import com.nuvio.tv.core.network.imageNetworkFetcherFactory
@@ -40,6 +41,7 @@ import kotlinx.coroutines.launch
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
+import okhttp3.OkHttp
 import okhttp3.OkHttpClient
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -56,6 +58,8 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
     @Inject lateinit var serverUserStateProjection: dagger.Lazy<ServerUserStateProjection>
     @Inject lateinit var watchedMovieLibraryCleanup: dagger.Lazy<com.nuvio.tv.data.repository.WatchedMovieLibraryCleanup>
     @Inject lateinit var baseOkHttpClient: dagger.Lazy<OkHttpClient>
+
+    @Inject lateinit var startupGate: StartupGate
 
     private val appStartupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -101,12 +105,17 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
             .getString("locale_tag", null)
         LocaleCache.localeTag = tag ?: ""
 
+        // OkHttp loads the Conscrypt native library here. Its own startup initializer, removed in the
+        // manifest, would do it on the main thread before the first frame.
+        appStartupScope.launch { OkHttp.initialize(this@NuvioApplication) }
+
         // Defer heavy Hilt graph construction and background service startup onto Dispatchers.IO
         // so Application.onCreate() returns immediately and Activity launch isn't starved.
         appStartupScope.launch {
             SentryInitializer.start(this@NuvioApplication, sentrySettingsDataStore.get())
             simklAnimeIdPreferenceHolder.get()
             delay(200L)
+            startupGate.await()
             startupSyncService.get()
             androidTvChannelSyncService.get().start()
             serverUserStateProjection.get().start()

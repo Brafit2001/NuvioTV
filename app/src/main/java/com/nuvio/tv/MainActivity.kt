@@ -148,6 +148,8 @@ import com.nuvio.tv.core.deeplink.DeepLinkParser
 import com.nuvio.tv.core.player.PlayerWindowBackdrop
 import com.nuvio.tv.core.party.PartyRepository
 import com.nuvio.tv.core.profile.ProfileManager
+import com.nuvio.tv.core.startup.StartupGate
+import com.nuvio.tv.core.startup.getOffMain
 import com.nuvio.tv.core.sync.ProfileSyncService
 import com.nuvio.tv.core.sync.StartupSyncService
 import com.nuvio.tv.core.tracking.TrackingProgressRefreshCoordinator
@@ -156,6 +158,7 @@ import com.nuvio.tv.data.local.AppOnboardingDataStore
 import com.nuvio.tv.data.local.AuthSessionNoticeDataStore
 import com.nuvio.tv.data.local.ExperienceModeDataStore
 import com.nuvio.tv.data.local.LayoutPreferenceDataStore
+import com.nuvio.tv.data.local.MemberAccessDataStore
 import com.nuvio.tv.data.local.StartupAuthNotice
 import com.nuvio.tv.data.local.ThemeDataStore
 import com.nuvio.tv.data.repository.MemberAccessRepository
@@ -191,6 +194,7 @@ import com.nuvio.tv.ui.membership.LocalMemberAccess
 import com.nuvio.tv.ui.screens.account.AuthQrSignInScreen
 import com.nuvio.tv.ui.screens.addon.EssentialAddonSetupScreen
 import com.nuvio.tv.ui.screens.profile.ProfileSelectionScreen
+import com.nuvio.tv.ui.screens.settings.MemoryBudget
 import com.nuvio.tv.ui.theme.NuvioComponents
 import com.nuvio.tv.ui.theme.NuvioLayout
 import com.nuvio.tv.ui.theme.NuvioMotion
@@ -220,8 +224,11 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -242,16 +249,14 @@ private const val SIDEBAR_AUTO_COLLAPSE_DELAY_MS = 3_000L
 
 private const val MAX_SUPPORTED_FONT_SCALE = 1.15f
 
-// Upper bound on how long cold-start background work waits for Home to report itself drawn
-// (e.g. when startup stops at profile selection or onboarding, Home never reports).
+// Upper bound on how long cold-start background work waits for Home to be drawn
+// (it isn't while startup is stopped at profile selection or onboarding).
 private const val STARTUP_DEFERRED_WORK_MAX_WAIT_MS = 10_000L
-
-/** Builds a deferred singleton (and its graph) off the main thread. */
-private suspend fun <T> dagger.Lazy<T>.getOffMain(): T = withContext(Dispatchers.IO) { get() }
 
 // Hilt can resolve the HTTP, authentication and storage graphs alongside the first
 // composition. Keep collecting the original flows so later profile changes still apply.
-private fun <T, R> dagger.Lazy<T>.deferredFlow(source: (T) -> Flow<R>): Flow<R> = flow {
+private fun <T, R> dagger.Lazy<T>.deferredFlow(gate: StartupGate, source: (T) -> Flow<R>): Flow<R> = flow {
+    gate.await()
     emitAll(source(getOffMain()))
 }
 
@@ -351,6 +356,12 @@ open class MainActivity : ComponentActivity() {
     @Inject
     lateinit var partyRepository: dagger.Lazy<PartyRepository>
 
+    @Inject
+    lateinit var startupGate: StartupGate
+
+    @Inject
+    lateinit var memberAccessDataStore: MemberAccessDataStore
+
     private val pendingDeepLinkUrl = MutableStateFlow<String?>(null)
     private val pendingLaunchIntent = MutableStateFlow<Intent?>(null)
 
@@ -369,6 +380,9 @@ open class MainActivity : ComponentActivity() {
 
     /** Completes once Home reports itself fully drawn (ReportDrawnWhen), i.e. cold-start loading ended. */
     private val startupDrawn = CompletableDeferred<Unit>()
+
+    /** The picker reports itself drawn too, but work waiting for Home has to keep waiting. */
+    private var pickerReportedDrawn = false
 
     private suspend fun awaitStartupDrawn() {
         withTimeoutOrNull(STARTUP_DEFERRED_WORK_MAX_WAIT_MS) { startupDrawn.await() }
@@ -397,8 +411,20 @@ open class MainActivity : ComponentActivity() {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         isFirstResumeAfterCreate = true
-        lifecycleScope.launch(Dispatchers.IO) { authManager.get() }
-        lifecycleScope.launch(Dispatchers.IO) { addonRepository.get() }
+        lifecycleScope.launch(Dispatchers.IO) {
+            // Only the picker can be drawn without the account, and only once onboarding is over.
+            val opensPicker = profileManager.opensPickerOnLaunch.filterNotNull().first() &&
+                appOnboardingDataStore.hasSeenAuthQrOnFirstLaunch.first()
+            if (!opensPicker) startupGate.open()
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            startupGate.await()
+            authManager.get()
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            startupGate.await()
+            addonRepository.get()
+        }
         lifecycleScope.launch(Dispatchers.IO) {
             // Open Coil's disk journal while startup settings load. The first row
             // should spend its image slots reading artwork, not opening the cache.
@@ -408,7 +434,9 @@ open class MainActivity : ComponentActivity() {
                 // A cache miss or unavailable storage must not block Home.
             }
         }
-        fullyDrawnReporter.addOnReportDrawnListener { startupDrawn.complete(Unit) }
+        fullyDrawnReporter.addOnReportDrawnListener {
+            if (!pickerReportedDrawn) startupDrawn.complete(Unit)
+        }
         window?.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
 
         // Wire the Activity-level launcher to the tracker
@@ -460,7 +488,7 @@ open class MainActivity : ComponentActivity() {
             }
             val hasSeenAuthQrOnFirstLaunch by hasSeenAuthQrFlow.collectAsState(initial = null)
             val authState by remember(authManager) {
-                authManager.deferredFlow { it.authState }
+                authManager.deferredFlow(startupGate) { it.authState }
             }.collectAsState(initial = AuthState.Loading)
             val context = LocalContext.current
 
@@ -496,6 +524,7 @@ open class MainActivity : ComponentActivity() {
             val startupLoadingState = remember(activeProfileId, startupSession) { StartupLoadingState() }
             val profiles by profileManager.profiles.collectAsState()
             val hasEverSelectedProfile by profileManager.hasEverSelectedProfile.collectAsState()
+            val opensPickerOnLaunch by profileManager.opensPickerOnLaunch.collectAsState()
             val rememberLastProfileEnabled by profileManager.rememberLastProfileEnabled.collectAsState()
             val activeProfile = remember(activeProfileId, profiles) {
                 profiles.firstOrNull { it.id == activeProfileId }
@@ -514,6 +543,11 @@ open class MainActivity : ComponentActivity() {
 
             val activeProfileHasPin = remember(activeProfileId, profilePinStates) {
                 profilePinStates[activeProfileId] == true
+            }
+
+            LaunchedEffect(hasSelectedProfileThisSession) {
+                // Covers a session restored past the picker, which then never reports itself drawn.
+                if (hasSelectedProfileThisSession) startupGate.open()
             }
 
             var profileSwitchedManually by remember { mutableStateOf(false) }
@@ -538,7 +572,12 @@ open class MainActivity : ComponentActivity() {
 
             var avatarCatalog by remember { mutableStateOf(emptyList<com.nuvio.tv.data.remote.supabase.AvatarCatalogItem>()) }
             var readyAvatarRepository by remember { mutableStateOf<AvatarRepository?>(null) }
-            val accessFlow = remember(memberAccessRepository) { memberAccessRepository.deferredFlow { it.access } }
+            val accessFlow = remember(memberAccessRepository) {
+                memberAccessRepository.deferredFlow(startupGate) { it.access }.onStart {
+                    // Same value the repository starts from, without building the account graph for it.
+                    withContext(Dispatchers.IO) { memberAccessDataStore.getLastKnown() }?.let { emit(it) }
+                }
+            }
             val avatarMemberAccess by accessFlow.collectAsState(initial = MemberAccess.None)
             val hasProfileAvatarAccess = avatarMemberAccess.entitlements
                 .includes(CosmeticEntitlement.PROFILE_AVATARS)
@@ -637,7 +676,7 @@ open class MainActivity : ComponentActivity() {
             }
             val installedAddons by key(activeProfileId, startupSession) {
                 remember(addonRepository) {
-                    addonRepository.deferredFlow { it.getInstalledAddons() }
+                    addonRepository.deferredFlow(startupGate) { it.getInstalledAddons() }
                 }.collectAsState(initial = null)
             }
             val discoverLocation = mainUiPrefs.discoverLocation
@@ -670,7 +709,7 @@ open class MainActivity : ComponentActivity() {
                     entitlements = mainUiPrefs.memberAccess.entitlements
                 )
                 val profileBgCatalog by remember(profileBackgroundRepository) {
-                    profileBackgroundRepository.deferredFlow { it.catalog }
+                    profileBackgroundRepository.deferredFlow(startupGate) { it.catalog }
                 }.collectAsState(initial = emptyList())
                 // Cache splash background in SharedPreferences so the splash
                 // can show the correct background on cold start when
@@ -798,8 +837,11 @@ open class MainActivity : ComponentActivity() {
                     Box(modifier = Modifier.fillMaxSize()) {
 
                     var startupDestination = StartupDestination.Loading
+                    // The picker works from data stored on the device, so it doesn't wait for the account.
+                    val pickerReady = hasSeenAuthQrOnFirstLaunch == true && opensPickerOnLaunch == true &&
+                        profiles.size > 1 && !hasSelectedProfileThisSession
                     val surfaceContentReady = hasSeenAuthQrOnFirstLaunch != null &&
-                        authState !is AuthState.Loading
+                        (pickerReady || authState !is AuthState.Loading)
 
                     if (!surfaceContentReady) {
                         // Still loading auth state; nothing to show yet.
@@ -854,6 +896,14 @@ open class MainActivity : ComponentActivity() {
 
                     if (shouldShowProfileSelection) {
                         startupDestination = if (splashTriggered) StartupDestination.Loading else StartupDestination.ProfileSelection
+                        LaunchedEffect(Unit) {
+                            repeat(2) { withFrameNanos { } }
+                            startupGate.open()
+                            if (!fullyDrawnReporter.isFullyDrawnReported) {
+                                pickerReportedDrawn = true
+                                reportFullyDrawn()
+                            }
+                        }
                         ProfileSelectionScreen(
                             onProfileClicked = {
                                 splashTriggered = true
@@ -875,8 +925,12 @@ open class MainActivity : ComponentActivity() {
                             },
                             onProfileSelected = {
                                 hasSelectedProfileThisSession = true
-                                if (authManager.get().authState.value is AuthState.FullAccount) {
-                                    startupSyncService.get().requestSyncNow()
+                                lifecycleScope.launch {
+                                    // A fast press can get here before the account is loaded.
+                                    val account = authManager.getOffMain().authState.first { it !is AuthState.Loading }
+                                    if (account is AuthState.FullAccount) {
+                                        startupSyncService.getOffMain().requestSyncNow()
+                                    }
                                 }
                             }
                         )
@@ -1192,8 +1246,9 @@ open class MainActivity : ComponentActivity() {
                         if (!confirmExitEnabled || backPressedOnce) {
                             finishAffinity()
                             finishAndRemoveTask()
-                            if (confirmExitEnabled) {
-                                // Kill the process to free RAM on low-memory devices.
+                            if (confirmExitEnabled && MemoryBudget.isLowRamTier) {
+                                // Kill the process to free RAM on low-memory devices. Elsewhere it stays
+                                // cached, so opening the app again isn't a cold start.
                                 android.os.Process.killProcess(android.os.Process.myPid())
                             }
                         } else {
@@ -1308,6 +1363,10 @@ open class MainActivity : ComponentActivity() {
                             startupLoadingState.complete = true
                         }
                     }
+                    LaunchedEffect(startupLoadingState.complete) {
+                        // After the picker, Home's own report is ignored: a launch is reported once.
+                        if (startupLoadingState.complete) startupDrawn.complete(Unit)
+                    }
                     StartupSplashOverlay(
                         startupSplashEnabled = startupSplashEnabled,
                         startupLoadingState = startupLoadingState,
@@ -1345,6 +1404,7 @@ open class MainActivity : ComponentActivity() {
         val isColdStartResume = isFirstResumeAfterCreate
         isFirstResumeAfterCreate = false
         lifecycleScope.launch {
+            startupGate.await()
             startupSyncService.getOffMain().requestForegroundSync()
         }
         lifecycleScope.launch {
@@ -1435,6 +1495,7 @@ open class MainActivity : ComponentActivity() {
         externalPlaybackTracker.raiseAutoNextOverlayOnReturn()
         super.onStart()
         lifecycleScope.launch {
+            startupGate.await()
             val syncService = startupSyncService.getOffMain()
             val channelSyncService = androidTvChannelSyncService.getOffMain()
             // onStop may have run while the services were being built off the main thread.
